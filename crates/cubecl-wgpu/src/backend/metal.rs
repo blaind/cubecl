@@ -82,10 +82,10 @@ fn request_device(
 
 pub fn register_metal_features(
     adapter: &wgpu::Adapter,
+    features: Features,
     props: &mut DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
 ) {
-    let features = adapter.features();
     unsafe {
         if let Some(adapter) = adapter.as_hal::<hal::api::Metal>() {
             register_features(&adapter, props, features, comp_options);

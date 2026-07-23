@@ -386,6 +386,20 @@ where
         stream_id: StreamId,
     ) -> Result<ManagedResource<<Self::Storage as ComputeStorage>::Resource>, ServerError>;
 
+    /// Registers a resource allocated outside this server and returns a managed handle for it.
+    ///
+    /// Backends that do not support external resources reject this operation.
+    fn register_external(
+        &mut self,
+        _resource: <Self::Storage as ComputeStorage>::Resource,
+        _stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        Err(IoError::UnsupportedIoOperation {
+            backtrace: BackTrace::capture(),
+        }
+        .into())
+    }
+
     /// Executes the `kernel` over the given memory `handles`.
     ///
     /// Kernels have mutable access to every resource they are given
@@ -731,6 +745,16 @@ pub enum IoError {
     #[error("the provided strides are not supported for this operation\n{backtrace}")]
     UnsupportedStrides {
         /// The backtrace.
+        #[cfg_attr(std_io, serde(skip))]
+        backtrace: BackTrace,
+    },
+
+    /// An externally supplied resource does not satisfy this runtime's requirements.
+    #[error("the provided resource is invalid: {reason}\n{backtrace}")]
+    InvalidResource {
+        /// Why the resource cannot be registered.
+        reason: Reason,
+        /// The captured backtrace.
         #[cfg_attr(std_io, serde(skip))]
         backtrace: BackTrace,
     },

@@ -85,6 +85,17 @@ pub trait ComputeStorage: Send {
     /// Allocates `size` units of memory and returns a handle to it
     fn alloc(&mut self, size: u64) -> Result<StorageHandle, IoError>;
 
+    /// Registers a resource allocated outside this storage.
+    ///
+    /// Implementations that support external resources must retain the resource until
+    /// [`Self::dealloc`] is called for the returned handle. The default implementation rejects
+    /// registration.
+    fn register_external(&mut self, _resource: Self::Resource) -> Result<StorageHandle, IoError> {
+        Err(IoError::UnsupportedIoOperation {
+            backtrace: cubecl_common::backtrace::BackTrace::capture(),
+        })
+    }
+
     /// Deallocates the memory pointed by the given storage id.
     ///
     /// These deallocations might need to be flushed with [`Self::flush`].

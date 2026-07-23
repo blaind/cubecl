@@ -209,6 +209,23 @@ impl<R: Runtime> ComputeClient<R> {
             .unwrap()
     }
 
+    /// Registers a resource allocated outside this runtime.
+    ///
+    /// The resource must belong to the same underlying device as this client. Supporting
+    /// runtimes retain it until the returned handle and all derived bindings are released.
+    pub fn register_external(
+        &self,
+        resource: <<R::Server as ComputeServer>::Storage as ComputeStorage>::Resource,
+    ) -> Result<Handle, ServerError>
+    where
+        <<R::Server as ComputeServer>::Storage as ComputeStorage>::Resource: 'static,
+    {
+        let stream_id = self.stream_id();
+        self.device
+            .submit_blocking(move |server| server.register_external(resource, stream_id))
+            .unwrap()
+    }
+
     fn do_create_from_slices(
         &self,
         descriptors: Vec<MemoryLayoutDescriptor>,

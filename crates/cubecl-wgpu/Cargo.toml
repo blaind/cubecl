@@ -84,7 +84,6 @@ wgpu-hal = { workspace = true, optional = true }
 bytemuck = { workspace = true }
 
 async-channel = { workspace = true }
-derive-new = { workspace = true }
 hashbrown = { workspace = true }
 
 cfg-if = { workspace = true }
@@ -124,6 +123,7 @@ half = { workspace = true }
 paste = { workspace = true }
 pretty_assertions = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }
+wgpu = { workspace = true, features = ["noop"] }
 
 [build-dependencies]
 cfg_aliases = "0.2.1"

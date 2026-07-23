@@ -17,8 +17,8 @@ use cubecl_core::{
     future::DynFut,
     prelude::*,
     server::{
-        CopyDescriptor, IoError, KernelArguments, LaunchError, ProfileError, ProfilingToken,
-        ServerCommunication, ServerError, ServerUtilities,
+        CopyDescriptor, Handle, IoError, KernelArguments, LaunchError, ProfileError,
+        ProfilingToken, ServerCommunication, ServerError, ServerUtilities,
     },
     zspace::{Strides, strides},
 };
@@ -360,6 +360,17 @@ impl<C: WgpuCompiler> ComputeServer for WgpuServer<C> {
         let resource = stream.mem_manage.get_resource(binding)?;
 
         Ok(ManagedResource::new(memory, resource))
+    }
+
+    fn register_external(
+        &mut self,
+        resource: WgpuResource,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        let size = resource.size;
+        let stream = self.scheduler.stream(&stream_id);
+        let memory = stream.mem_manage.register_external(resource)?;
+        Ok(Handle::from_memory(memory, stream_id, size))
     }
 
     unsafe fn launch(

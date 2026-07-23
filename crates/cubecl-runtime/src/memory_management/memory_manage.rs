@@ -1,6 +1,9 @@
 use super::{
     MemoryConfiguration, MemoryPoolOptions, MemoryUsage, PoolType,
-    memory_pool::{ExclusiveMemoryPool, MemoryPool, PersistentPool, SlicedPool},
+    memory_pool::{
+        EXTERNAL_POOL_INDEX, ExclusiveMemoryPool, ExternalMemoryPool, MemoryPool, PersistentPool,
+        SlicedPool,
+    },
 };
 use crate::{
     config::{
@@ -116,6 +119,7 @@ pub enum MemoryAllocationMode {
 /// Reserves and keeps track of chunks of memory in the storage, and slices upon these chunks.
 pub struct MemoryManagement<Storage> {
     name: String,
+    external: ExternalMemoryPool,
     persistent: PersistentPool,
     pools: Vec<DynamicPool>,
     storage: Storage,
@@ -342,6 +346,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
 
         Self {
             name: options.name,
+            external: ExternalMemoryPool::new(),
             persistent: PersistentPool::new(
                 properties.max_page_size,
                 properties.alignment,
@@ -383,6 +388,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
             || "Manual memory cleanup ...".to_string(),
         );
 
+        self.external.cleanup(&mut self.storage);
         self.persistent
             .cleanup(&mut self.storage, self.alloc_reserve_count, explicit);
 
@@ -401,7 +407,11 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
     fn find(&self, binding: ManagedMemoryBinding) -> Result<&Slice, IoError> {
         let id = binding.descriptor();
 
-        if id.location().pool >= self.pools.len() as u8 {
+        if id.location().pool == EXTERNAL_POOL_INDEX {
+            return self.external.find(&binding);
+        }
+
+        if id.location().pool == self.pools.len() as u8 {
             return self.persistent.find(&binding);
         }
 
@@ -521,6 +531,24 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
         allocated
     }
 
+    /// Registers a storage resource allocated outside this memory manager.
+    ///
+    /// External resources are tracked for binding lifetime, but are never reused to satisfy
+    /// ordinary [`Self::reserve`] calls.
+    pub fn register_external(
+        &mut self,
+        resource: Storage::Resource,
+    ) -> Result<ManagedMemoryHandle, IoError> {
+        let storage = self.storage.register_external(resource)?;
+        match self.external.register(storage.clone()) {
+            Ok(handle) => Ok(handle),
+            Err(error) => {
+                self.storage.dealloc(storage.id);
+                Err(error)
+            }
+        }
+    }
+
     /// Fetch the storage used by the memory manager.
     ///
     /// # Notes
@@ -546,7 +574,9 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
             },
             |m1, m2| m1.combine(m2),
         );
-        memory_usage.combine(self.persistent.get_memory_usage())
+        memory_usage
+            .combine(self.persistent.get_memory_usage())
+            .combine(self.external.get_memory_usage())
     }
 
     /// Print out a report of the current memory usage.
@@ -572,7 +602,13 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
         }
 
         let pool_index = descriptor.location().pool as usize;
-        if pool_index >= self.pools.len() {
+        if descriptor.location().pool == EXTERNAL_POOL_INDEX {
+            return Err(IoError::InvalidResource {
+                backtrace: BackTrace::capture(),
+                reason: "external memory cannot be rebound".into(),
+            });
+        }
+        if pool_index == self.pools.len() {
             return self.persistent.bind(reserved, assigned, cursor);
         }
 
@@ -591,6 +627,10 @@ impl<Storage: ComputeStorage> core::fmt::Display for MemoryManagement<Storage> {
         f.write_str("\n# MemoryManagement\n\n")?;
         f.write_fmt(format_args!(" - name: {:?}\n", self.name))?;
         f.write_fmt(format_args!("\n## Persistent\n\n{}", self.persistent))?;
+        f.write_fmt(format_args!(
+            "\n## External\n\n{}\n",
+            self.external.get_memory_usage()
+        ))?;
         f.write_str("\n## Dynamic\n\n")?;
 
         for pool in self.pools.iter() {

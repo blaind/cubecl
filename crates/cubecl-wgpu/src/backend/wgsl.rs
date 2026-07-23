@@ -60,17 +60,17 @@ pub async fn request_device(adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Que
 }
 
 pub fn register_wgsl_features(
-    adapter: &wgpu::Adapter,
+    enabled_features: Features,
     props: &mut cubecl_ir::DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
 ) {
-    register_types(props, adapter);
+    register_types(props, enabled_features);
     if props.supports_type(ElemType::UInt(UIntKind::U64)) {
         comp_options.supports_u64 = true;
     }
 }
 
-pub fn register_types(props: &mut DeviceProperties, adapter: &wgpu::Adapter) {
+pub fn register_types(props: &mut DeviceProperties, feats: Features) {
     use cubecl_core::ir::{AddressType, ElemType, FloatKind, IntKind};
     use cubecl_ir::features::*;
 
@@ -96,8 +96,6 @@ pub fn register_types(props: &mut DeviceProperties, adapter: &wgpu::Adapter) {
             AtomicUsage::LoadStore | AtomicUsage::Add,
         );
     }
-
-    let feats = adapter.features();
 
     if feats.contains(wgpu::Features::SHADER_INT64) {
         props.register_type_usage(ElemType::Int(IntKind::I64), TypeUsage::all());

@@ -241,6 +241,17 @@ pub struct WgpuSetup {
 /// This function generates a new, globally unique ID for the device every time it is called,
 /// even if called on the same device multiple times.
 pub fn init_device(setup: WgpuSetup, options: RuntimeOptions) -> WgpuDevice {
+    init_device_with_compiler::<AutoCompiler>(setup, options)
+}
+
+/// Create a [`WgpuDevice`] on an existing [`WgpuSetup`] for a specific compiler.
+///
+/// This is the external-device counterpart to compiler-specific Burn backends such as Vulkan.
+/// Call it at most once for a given setup and compiler combination.
+pub fn init_device_with_compiler<C: WgpuCompiler>(
+    setup: WgpuSetup,
+    options: RuntimeOptions,
+) -> WgpuDevice {
     use core::sync::atomic::{AtomicU32, Ordering};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -251,8 +262,8 @@ pub fn init_device(setup: WgpuSetup, options: RuntimeOptions) -> WgpuDevice {
     }
 
     let device_id = WgpuDevice::Existing(device_id);
-    let server = create_server(setup, options);
-    let _ = ComputeClient::<WgpuRuntime>::init(&device_id, server);
+    let server = create_server::<C>(setup, options);
+    let _ = ComputeClient::<WgpuRuntime<C>>::init(&device_id, server);
     device_id
 }
 
@@ -344,7 +355,8 @@ pub(crate) fn create_server<C: WgpuCompiler>(
 
     let mut compilation_options = Default::default();
 
-    let features = setup.adapter.features();
+    // An adopted device may enable only a subset of its adapter's capabilities.
+    let features = setup.device.features();
 
     let time_measurement = if features.contains(wgpu::Features::TIMESTAMP_QUERY) {
         TimingMethod::Device
@@ -378,6 +390,7 @@ pub(crate) fn create_server<C: WgpuCompiler>(
 
     backend::register_features(
         &setup.adapter,
+        features,
         &mut device_props,
         &mut compilation_options,
         &options.memory_config,

@@ -91,10 +91,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
                     wgpu::ShaderModuleDescriptorPassthrough {
                         label: Some(entrypoint_name),
                         spirv: Some(Cow::Borrowed(&repr.assembled_module)),
-                        entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
-                            name: entrypoint_name.into(),
-                            workgroup_size: cube_dim.into(),
-                        }]),
+                        num_workgroups: cube_dim.into(),
                         ..Default::default()
                     },
                 ))
@@ -105,10 +102,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
                     wgpu::ShaderModuleDescriptorPassthrough {
                         label: Some(entrypoint_name),
                         msl: Some(Cow::Borrowed(source)),
-                        entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
-                            name: entrypoint_name.into(),
-                            workgroup_size: cube_dim.into(),
-                        }]),
+                        num_workgroups: cube_dim.into(),
                         ..Default::default()
                     },
                 ))
@@ -297,28 +291,48 @@ async fn request_metal_device(_adapter: &Adapter) -> Option<(Device, Queue)> {
 
 pub fn register_features(
     adapter: &Adapter,
+    enabled_features: wgpu::Features,
     props: &mut DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
     memory_config: &MemoryConfiguration,
 ) {
-    if register_vulkan_features(adapter, props, comp_options, memory_config) {
+    if register_vulkan_features(
+        adapter,
+        enabled_features,
+        props,
+        comp_options,
+        memory_config,
+    ) {
         return;
     }
-    if register_metal_features(adapter, props, comp_options, memory_config) {
+    if register_metal_features(
+        adapter,
+        enabled_features,
+        props,
+        comp_options,
+        memory_config,
+    ) {
         return;
     }
-    wgsl::register_wgsl_features(adapter, props, comp_options);
+    wgsl::register_wgsl_features(enabled_features, props, comp_options);
 }
 
 #[cfg(feature = "spirv")]
 pub fn register_vulkan_features(
     adapter: &Adapter,
+    enabled_features: wgpu::Features,
     props: &mut DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
     memory_config: &MemoryConfiguration,
 ) -> bool {
     if is_vulkan(adapter) {
-        vulkan::register_vulkan_features(adapter, props, comp_options, memory_config)
+        vulkan::register_vulkan_features(
+            adapter,
+            enabled_features,
+            props,
+            comp_options,
+            memory_config,
+        )
     } else {
         false
     }
@@ -327,6 +341,7 @@ pub fn register_vulkan_features(
 #[cfg(not(feature = "spirv"))]
 pub fn register_vulkan_features(
     _adapter: &Adapter,
+    _enabled_features: wgpu::Features,
     _props: &mut DeviceProperties,
     _comp_options: &mut WgpuCompilationOptions,
     _memory_config: &MemoryConfiguration,
@@ -337,12 +352,13 @@ pub fn register_vulkan_features(
 #[cfg(all(feature = "msl", target_os = "macos"))]
 pub fn register_metal_features(
     adapter: &Adapter,
+    enabled_features: wgpu::Features,
     props: &mut DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
     _memory_config: &MemoryConfiguration,
 ) -> bool {
     if is_metal(adapter) {
-        metal::register_metal_features(adapter, props, comp_options);
+        metal::register_metal_features(adapter, enabled_features, props, comp_options);
         true
     } else {
         false
@@ -352,6 +368,7 @@ pub fn register_metal_features(
 #[cfg(not(all(feature = "msl", target_os = "macos")))]
 pub fn register_metal_features(
     _adapter: &Adapter,
+    _enabled_features: wgpu::Features,
     _props: &mut DeviceProperties,
     _comp_options: &mut WgpuCompilationOptions,
     _memory_config: &MemoryConfiguration,

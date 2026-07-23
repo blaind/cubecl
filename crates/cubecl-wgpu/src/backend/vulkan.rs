@@ -60,11 +60,11 @@ pub async fn request_vulkan_device(adapter: &wgpu::Adapter) -> Option<(wgpu::Dev
 
 pub fn register_vulkan_features(
     adapter: &wgpu::Adapter,
+    features: Features,
     props: &mut DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
     memory_config: &MemoryConfiguration,
 ) -> bool {
-    let features = adapter.features();
     unsafe {
         if let Some(adapter) = adapter.as_hal::<hal::api::Vulkan>() {
             register_features(&adapter, props, features, comp_options, memory_config)

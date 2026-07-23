@@ -99,6 +99,13 @@ impl WgpuMemManager {
         }
     }
 
+    pub(crate) fn register_external(
+        &mut self,
+        resource: WgpuResource,
+    ) -> Result<ManagedMemoryHandle, IoError> {
+        self.memory_pool.register_external(resource)
+    }
+
     pub(crate) fn reserve_staging(
         &mut self,
         size: u64,

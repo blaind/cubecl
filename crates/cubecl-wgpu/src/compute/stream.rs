@@ -8,7 +8,6 @@ use crate::{
     controller::WgpuAllocController,
     schedule::{Addresses, ScheduleTask},
 };
-use core::iter;
 #[cfg(renderdoc)]
 use core::{cell::LazyCell, ptr::null};
 use cubecl_common::{
@@ -647,16 +646,9 @@ impl WgpuStream {
             pass.set_immediates(0, bytemuck::cast_slice(&addresses));
         }
 
-        if !custom_resources.is_empty() {
-            let buffer_transitions =
-                custom_resources
-                    .iter()
-                    .map(|resource| wgpu::BufferTransition {
-                        buffer: &resource.buffer,
-                        state: wgpu::BufferUses::STORAGE_READ_WRITE,
-                    });
-            pass.transition_resources(buffer_transitions, iter::empty())
-        }
+        // External buffers are ordinary handles from this same wgpu device. Released wgpu 29
+        // tracks their state through bind-group usage just like allocator-owned buffers.
+        let _ = custom_resources;
 
         match dispatch.clone() {
             CubeCount::Static(x, y, z) => {
