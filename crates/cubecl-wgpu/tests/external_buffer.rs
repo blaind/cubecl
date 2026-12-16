@@ -25,6 +25,10 @@ const LEN: usize = 64;
 const VIEW: u64 = (LEN * size_of::<f32>()) as u64;
 /// A multiple of every storage offset alignment WebGPU allows.
 const OFFSET: u64 = 256;
+/// What an external buffer needs: kernels bind it, reads copy out of it, writes copy into it.
+const USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_SRC)
+    .union(wgpu::BufferUsages::COPY_DST);
 
 static SETUP: LazyLock<WgpuSetup> = LazyLock::new(|| {
     cubecl_wgpu::try_init_setup::<AutoGraphicsApi>(
@@ -123,11 +127,7 @@ fn a_registered_buffer_is_read_and_written_in_place() {
 
     // A view in the middle of the owner's buffer, which the runtime must leave alone around it.
     let size = OFFSET + VIEW + OFFSET;
-    let buffer = buffer(
-        setup,
-        size,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-    );
+    let buffer = buffer(setup, size, USAGE);
     let mut owned = vec![-1.0f32; size as usize / size_of::<f32>()];
     let view = OFFSET as usize / size_of::<f32>()..(OFFSET + VIEW) as usize / size_of::<f32>();
     for (i, value) in owned[view.clone()].iter_mut().enumerate() {
@@ -215,11 +215,7 @@ fn a_registered_buffer_is_read_and_written_in_place() {
 fn a_released_buffer_goes_back_with_its_retention() {
     let (setup, device) = runtime();
     let client = <WgpuRuntime>::client(&device);
-    let buffer = buffer(
-        setup,
-        VIEW,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
+    let buffer = buffer(setup, VIEW, USAGE);
     if refused_without_address(&client, &buffer) {
         return;
     }
@@ -274,31 +270,70 @@ fn a_released_buffer_goes_back_with_its_retention() {
 fn an_invalid_view_is_refused() {
     let (setup, device) = runtime();
     let client = <WgpuRuntime>::client(&device);
-    let storage = buffer(setup, 2 * OFFSET, wgpu::BufferUsages::STORAGE);
-    let copy_only = buffer(setup, 2 * OFFSET, wgpu::BufferUsages::COPY_DST);
+    let usable = buffer(setup, 2 * OFFSET, USAGE);
+    let without = |usage: wgpu::BufferUsages| buffer(setup, 2 * OFFSET, USAGE.difference(usage));
     // Two bytes past the offset: a view of both binds a whole word.
-    let short = buffer(setup, OFFSET + 2, wgpu::BufferUsages::STORAGE);
+    let short = buffer(setup, OFFSET + 2, USAGE);
 
+    // Without COPY_SRC a read, and without COPY_DST a write, would fail inside wgpu, on the
+    // device thread: both are refused here instead.
     let views = [
-        ("empty", storage.clone(), 0, 0),
-        ("no storage usage", copy_only, 0, VIEW),
-        ("misaligned offset", storage.clone(), 4, VIEW),
-        ("past the end", storage, OFFSET, 2 * OFFSET),
-        ("rounded past the end", short, OFFSET, 2),
+        ("empty", usable.clone(), 0, 0, "must not be empty"),
+        (
+            "no STORAGE",
+            without(wgpu::BufferUsages::STORAGE),
+            0,
+            VIEW,
+            "lacks BufferUsages(STORAGE)",
+        ),
+        (
+            "no COPY_SRC",
+            without(wgpu::BufferUsages::COPY_SRC),
+            0,
+            VIEW,
+            "lacks BufferUsages(COPY_SRC)",
+        ),
+        (
+            "no COPY_DST",
+            without(wgpu::BufferUsages::COPY_DST),
+            0,
+            VIEW,
+            "lacks BufferUsages(COPY_DST)",
+        ),
+        (
+            "misaligned offset",
+            usable.clone(),
+            4,
+            VIEW,
+            "not a multiple",
+        ),
+        (
+            "past the end",
+            usable,
+            OFFSET,
+            2 * OFFSET,
+            "exceeds the buffer",
+        ),
+        (
+            "rounded past the end",
+            short,
+            OFFSET,
+            2,
+            "exceeds the buffer",
+        ),
     ];
-    for (case, buffer, offset, size) in views {
+    for (case, buffer, offset, size, why) in views {
         let lease = Arc::new(Lease);
         let retained = Arc::downgrade(&lease);
         let result = client.register_external::<Server>(
             WgpuResource::from_external_buffer_with_retention(buffer, offset, size, lease),
         );
-        assert!(
-            matches!(
-                result,
-                Err(ServerError::Io(IoError::InvalidResource { .. }))
-            ),
-            "{case}: {result:?}"
-        );
+        match result {
+            Err(ServerError::Io(IoError::InvalidResource { reason, .. })) => {
+                assert!(reason.to_string().contains(why), "{case}: {reason}")
+            }
+            other => panic!("{case}: {other:?}"),
+        }
         assert!(retained.upgrade().is_none(), "{case}: nothing kept");
     }
 

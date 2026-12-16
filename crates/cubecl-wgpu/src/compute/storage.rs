@@ -5,6 +5,12 @@ use cubecl_server::storage::{ComputeStorage, StorageHandle, StorageId, StorageUt
 use std::{any::Any, num::NonZeroU64, ptr::NonNull, sync::Arc};
 use wgpu::BufferUsages;
 
+/// The usages an external buffer needs: kernels bind it, reads copy out of it and writes copy
+/// into it.
+const EXTERNAL_USAGES: BufferUsages = BufferUsages::STORAGE
+    .union(BufferUsages::COPY_SRC)
+    .union(BufferUsages::COPY_DST);
+
 /// Minimum buffer size in bytes. The WebGPU spec requires buffer sizes > 0, and shaders
 /// declare typed arrays (e.g. `array<vec4<f32>>`) that impose a minimum binding size.
 /// 32 bytes covers the largest possible binding type (`vec4<f64>`).
@@ -84,9 +90,9 @@ impl WgpuResource {
     /// with [`Client::register_external`](cubecl_server::client::Client::register_external).
     ///
     /// The buffer must come from the client's [`wgpu::Device`] and have
-    /// [`STORAGE`](BufferUsages::STORAGE) usage, and `offset` must be a multiple of the device's
-    /// memory alignment. Reading the handle also needs [`COPY_SRC`](BufferUsages::COPY_SRC), and
-    /// writing it [`COPY_DST`](BufferUsages::COPY_DST).
+    /// [`STORAGE`](BufferUsages::STORAGE), [`COPY_SRC`](BufferUsages::COPY_SRC) and
+    /// [`COPY_DST`](BufferUsages::COPY_DST) usage, for kernels, reads and writes, and `offset`
+    /// must be a multiple of the device's memory alignment.
     ///
     /// Where kernels address buffers by device address (the SPIR-V compiler), a view without one
     /// is refused: set [`address`](Self::address) to the buffer's device address.
@@ -223,17 +229,11 @@ impl ComputeStorage for WgpuStorage {
         if size == 0 {
             return Err(invalid("an external buffer view must not be empty".into()));
         }
-        if !buffer.usage().contains(BufferUsages::STORAGE) {
-            return Err(invalid("an external buffer needs STORAGE usage".into()));
-        }
-        // SPIR-V kernels reach every buffer through its device address, which a buffer wgpu
-        // allocated does not have.
-        if self.vk_storage && address.is_none() {
-            return Err(invalid(
-                "kernels on this device address buffers by device address, which the external \
-                 buffer does not carry"
-                    .into(),
-            ));
+        let missing = EXTERNAL_USAGES.difference(buffer.usage());
+        if !missing.is_empty() {
+            return Err(invalid(format!(
+                "an external buffer needs {EXTERNAL_USAGES:?} usage, and lacks {missing:?}"
+            )));
         }
         if !offset.is_multiple_of(self.mem_alignment as u64) {
             return Err(invalid(format!(
@@ -259,6 +259,15 @@ impl ComputeStorage for WgpuStorage {
                  buffer's {} bytes",
                 buffer.size()
             )));
+        }
+        // SPIR-V kernels reach every buffer through its device address, which a buffer wgpu
+        // allocated does not have.
+        if self.vk_storage && address.is_none() {
+            return Err(invalid(
+                "kernels on this device address buffers by device address, which the external \
+                 buffer does not carry"
+                    .into(),
+            ));
         }
 
         let id = StorageId::new();
