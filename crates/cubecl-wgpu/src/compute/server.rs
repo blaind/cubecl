@@ -15,7 +15,7 @@ use cubecl_common::{
     bytes::Bytes,
     profile::{ProfileDuration, TimingMethod},
 };
-use cubecl_core::server::{BufferBinding, KernelResource};
+use cubecl_core::server::{BufferBinding, Handle, KernelResource};
 use cubecl_core::zspace::Shape;
 use cubecl_core::{
     MemoryConfiguration, WgpuCompilationOptions,
@@ -953,5 +953,21 @@ impl<C: WgpuCompiler> ServerStorage for WgpuServer<C> {
             binding.offset_start,
             binding.offset_end,
         )?)
+    }
+
+    fn register_external(
+        &mut self,
+        resource: WgpuResource,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        let size = resource.size;
+        let stream = self.scheduler.stream(&stream_id);
+        let memory = stream.memory.register_external(resource)?;
+        Ok(Handle::from_memory(
+            memory,
+            self.utilities.service,
+            stream_id,
+            size,
+        ))
     }
 }

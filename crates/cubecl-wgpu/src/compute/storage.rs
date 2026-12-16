@@ -2,7 +2,7 @@ use cubecl_core::server::IoError;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::collections::HashMap;
 use cubecl_server::storage::{ComputeStorage, StorageHandle, StorageId, StorageUtilization};
-use std::{num::NonZeroU64, ptr::NonNull};
+use std::{any::Any, num::NonZeroU64, ptr::NonNull, sync::Arc};
 use wgpu::BufferUsages;
 
 /// Minimum buffer size in bytes. The WebGPU spec requires buffer sizes > 0, and shaders
@@ -13,6 +13,8 @@ const MIN_BUFFER_SIZE: u64 = 32;
 /// Buffer storage for wgpu.
 pub struct WgpuStorage {
     memory: HashMap<StorageId, WgpuMemory>,
+    /// Buffers registered from outside, which stay their owners' memory.
+    external: HashMap<StorageId, WgpuMemory>,
     /// The bytes `memory` holds.
     allocated: u64,
     device: wgpu::Device,
@@ -27,6 +29,9 @@ impl core::fmt::Debug for WgpuStorage {
         f.write_str(format!("WgpuStorage {{ device: {:?} }}", self.device).as_str())
     }
 }
+
+/// The owner of an external buffer, kept alive while the runtime may still use the buffer.
+pub(crate) type Retention = Arc<dyn Any + Send + Sync>;
 
 /// A buffer's persistent host mapping. Crate private: writes through it need an idle queue.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +59,9 @@ pub struct WgpuResource {
     ///
     /// The result considers the offset.
     pub size: u64,
+    /// The owner of an external buffer, which every view of it keeps alive.
+    #[new(default)]
+    pub(crate) retention: Option<Retention>,
 }
 
 /// The memory that can be allocated for wgpu.
@@ -66,9 +74,45 @@ pub struct WgpuMemory {
     /// The buffer host mapping, if host visible.
     #[new(default)]
     pub(crate) host_ptr: Option<HostPtr>,
+    /// The owner of an external buffer, released with the memory.
+    #[new(default)]
+    pub(crate) retention: Option<Retention>,
 }
 
 impl WgpuResource {
+    /// A view of `size` bytes at `offset` in a buffer allocated outside the runtime, to register
+    /// with [`Client::register_external`](cubecl_server::client::Client::register_external).
+    ///
+    /// The buffer must come from the client's [`wgpu::Device`] and have
+    /// [`STORAGE`](BufferUsages::STORAGE) usage, and `offset` must be a multiple of the device's
+    /// memory alignment. Reading the handle also needs [`COPY_SRC`](BufferUsages::COPY_SRC), and
+    /// writing it [`COPY_DST`](BufferUsages::COPY_DST).
+    ///
+    /// Where kernels address buffers by device address (the SPIR-V compiler), a view without one
+    /// is refused: set [`address`](Self::address) to the buffer's device address.
+    pub fn from_external_buffer(buffer: wgpu::Buffer, offset: u64, size: u64) -> Self {
+        Self::new(buffer, None, offset, size)
+    }
+
+    /// Like [`from_external_buffer`](Self::from_external_buffer), keeping `retention` alive
+    /// until the runtime hands the buffer back.
+    ///
+    /// Holding a [`wgpu::Buffer`] keeps the buffer, not the owner's claim on it: an engine may
+    /// hand a buffer it considers free to someone else. `retention` stands for that claim. The
+    /// runtime drops it once the registered handle and every binding derived from it are gone,
+    /// the work queued against the buffer was submitted, and a memory cleanup released it.
+    pub fn from_external_buffer_with_retention<T: Send + Sync + 'static>(
+        buffer: wgpu::Buffer,
+        offset: u64,
+        size: u64,
+        retention: Arc<T>,
+    ) -> Self {
+        Self {
+            retention: Some(retention),
+            ..Self::from_external_buffer(buffer, offset, size)
+        }
+    }
+
     /// Return the binding view of the buffer.
     pub fn as_wgpu_bind_resource(&self) -> wgpu::BindingResource<'_> {
         // wgpu enforces 4-byte alignment for buffer binding sizes per the WebGPU spec.
@@ -102,6 +146,7 @@ impl WgpuStorage {
     ) -> Self {
         Self {
             memory: HashMap::new(),
+            external: HashMap::new(),
             allocated: 0,
             device,
             buffer_usages: usages,
@@ -122,12 +167,14 @@ impl ComputeStorage for WgpuStorage {
         let memory = self
             .memory
             .get(&handle.id)
+            .or_else(|| self.external.get(&handle.id))
             .ok_or_else(|| IoError::StorageHandleNotFound {
                 reason: format!("{} in the wgpu buffer storage", handle.id).into(),
                 backtrace: BackTrace::capture(),
             })?;
         Ok(WgpuResource {
             host_ptr: memory.host_ptr,
+            retention: memory.retention.clone(),
             ..WgpuResource::new(
                 memory.buffer.clone(),
                 memory.address,
@@ -161,10 +208,79 @@ impl ComputeStorage for WgpuStorage {
         ))
     }
 
+    fn register_external(&mut self, resource: Self::Resource) -> Result<StorageHandle, IoError> {
+        // Writes through a host mapping assume the runtime owns the buffer, so an external one
+        // always takes the queue.
+        let WgpuResource {
+            buffer,
+            address,
+            host_ptr: _,
+            offset,
+            size,
+            retention,
+        } = resource;
+
+        if size == 0 {
+            return Err(invalid("an external buffer view must not be empty".into()));
+        }
+        if !buffer.usage().contains(BufferUsages::STORAGE) {
+            return Err(invalid("an external buffer needs STORAGE usage".into()));
+        }
+        // SPIR-V kernels reach every buffer through its device address, which a buffer wgpu
+        // allocated does not have.
+        if self.vk_storage && address.is_none() {
+            return Err(invalid(
+                "kernels on this device address buffers by device address, which the external \
+                 buffer does not carry"
+                    .into(),
+            ));
+        }
+        if !offset.is_multiple_of(self.mem_alignment as u64) {
+            return Err(invalid(format!(
+                "external buffer offset {offset} is not a multiple of {} bytes",
+                self.mem_alignment
+            )));
+        }
+        // Bound the way `as_wgpu_bind_resource` binds it: rounded up to whole words.
+        let binding_size = size
+            .checked_next_multiple_of(4)
+            .ok_or_else(|| invalid(format!("external buffer view of {size} bytes overflows")))?;
+        let binding_limit = self.device.limits().max_storage_buffer_binding_size;
+        if binding_size > binding_limit {
+            return Err(invalid(format!(
+                "external buffer view of {binding_size} bytes exceeds the device's storage \
+                 binding limit of {binding_limit} bytes"
+            )));
+        }
+        let end = offset.checked_add(binding_size);
+        if end.is_none_or(|end| end > buffer.size()) {
+            return Err(invalid(format!(
+                "external buffer view of {binding_size} bytes at offset {offset} exceeds the \
+                 buffer's {} bytes",
+                buffer.size()
+            )));
+        }
+
+        let id = StorageId::new();
+        self.external.insert(
+            id,
+            WgpuMemory {
+                buffer,
+                address,
+                host_ptr: None,
+                retention,
+            },
+        );
+        Ok(StorageHandle::new(id, StorageUtilization { offset, size }))
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
     fn dealloc(&mut self, id: StorageId) {
         if let Some(memory) = self.memory.remove(&id) {
             self.allocated -= memory.buffer.size();
+        } else {
+            // Forgetting an external buffer hands it back to its owner.
+            self.external.remove(&id);
         }
     }
 
@@ -174,6 +290,13 @@ impl ComputeStorage for WgpuStorage {
 
     fn bytes_allocated(&self) -> u64 {
         self.allocated
+    }
+}
+
+fn invalid(reason: String) -> IoError {
+    IoError::InvalidResource {
+        reason: reason.into(),
+        backtrace: BackTrace::capture(),
     }
 }
 

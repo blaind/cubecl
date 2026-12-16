@@ -164,6 +164,9 @@ impl RelocatableStream for WgpuStream {
     }
 
     fn cleanup_memory(&mut self, failures: &mut ErrorGraph) {
+        // An external buffer this cleanup releases goes back to its owner, who may use it at
+        // once: the work already encoded against it has to reach the queue first.
+        self.submit();
         self.memory.cleanup(Cleanup::Explicit, failures);
         self.auxiliary.cleanup_uniforms();
     }
