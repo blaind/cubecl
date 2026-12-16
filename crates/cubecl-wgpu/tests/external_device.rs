@@ -9,6 +9,7 @@
 
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
+use cubecl_common::profile::TimingMethod;
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
 use cubecl_environment::future::block_on;
@@ -107,4 +108,29 @@ fn only_a_registered_setup_is_reported_lost() {
     assert!(!report_device_lost(&WgpuDevice::default(), "lost"));
     let unregistered = WgpuDevice::new(WgpuDeviceKind::Existing(u32::MAX));
     assert!(!report_device_lost(&unregistered, "lost"));
+}
+
+#[test]
+fn a_device_without_timestamp_queries_is_timed_on_the_host() {
+    // The adapter can time on the device; the device its owner requested does not enable it.
+    let adapter = SETUP.adapter.clone();
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .expect("a device without optional features");
+    assert!(!device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
+
+    let device = init_device(
+        WgpuSetup {
+            instance: SETUP.instance.clone(),
+            backend: adapter.get_info().backend,
+            adapter,
+            device,
+            queue,
+        },
+        RuntimeOptions::default(),
+    );
+    let client = <WgpuRuntime>::client(&device);
+    assert_eq!(client.properties().timing_method, TimingMethod::System);
 }

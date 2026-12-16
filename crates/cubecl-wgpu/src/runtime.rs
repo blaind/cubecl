@@ -752,7 +752,9 @@ fn try_create_server<C: WgpuCompiler>(
 
     let mut compilation_options = Default::default();
 
-    let features = setup.adapter.features();
+    // What the device enabled, which on a setup its owner requested can be less than the adapter
+    // offers: a timestamp query on a device without them is a validation error.
+    let features = setup.device.features();
 
     let time_measurement = if features.contains(wgpu::Features::TIMESTAMP_QUERY) {
         TimingMethod::Device
