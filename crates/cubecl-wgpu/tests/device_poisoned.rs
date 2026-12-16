@@ -6,14 +6,13 @@
 //! the same path, and the device-lost callback fires just as it would then.
 //!
 //! Every sync point after that must fail and say the device is poisoned, never
-//! panic.
+//! panic. A device `CubeCL` created hears of its loss through a callback of its
+//! own; one its owner registered is covered in `external_device.rs`.
 
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
 use cubecl_server::runtime::Runtime;
-use cubecl_wgpu::{
-    AutoGraphicsApi, RuntimeOptions, WgpuDevice, WgpuRuntime, init_device, init_setup,
-};
+use cubecl_wgpu::{AutoGraphicsApi, RuntimeOptions, WgpuDevice, WgpuRuntime, init_setup};
 
 #[cube(launch)]
 fn fill(out: &mut [u32]) {
@@ -24,9 +23,8 @@ fn fill(out: &mut [u32]) {
 
 #[test]
 fn a_poisoned_device_surfaces_at_every_sync_point() {
-    let setup = init_setup::<AutoGraphicsApi>(&WgpuDevice::default(), RuntimeOptions::default());
-    let wgpu_device = setup.device.clone();
-    let device = init_device(setup, RuntimeOptions::default());
+    let device = WgpuDevice::default();
+    let wgpu_device = init_setup::<AutoGraphicsApi>(&device, RuntimeOptions::default()).device;
     let client = <WgpuRuntime>::client(&device);
     let size = core::mem::size_of::<u32>();
 

@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use crate::WgpuCompiler;
+use crate::compute::device_poison::PoisonWatch;
 use crate::{
     AutoCompiler, AutoGraphicsApi, GraphicsApi, WgpuBackend, WgpuDevice, WgpuDeviceKind, backend,
     compute::WgpuServer, contiguous_strides,
@@ -49,8 +51,15 @@ impl<C: WgpuCompiler> DeviceService for WgpuServer<C> {
         let device = WgpuDevice::from_id(device_id);
         let setup =
             future::block_on(try_create_setup(&device)).expect("Unable to acquire wgpu device");
-        try_create_server(setup, RuntimeOptions::default(), device_id, device.backend)
-            .expect("Unable to initialize wgpu runtime")
+        let poison = PoisonWatch::watch(&setup.device);
+        try_create_server(
+            setup,
+            RuntimeOptions::default(),
+            device_id,
+            device.backend,
+            poison,
+        )
+        .expect("Unable to initialize wgpu runtime")
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {
@@ -227,6 +236,11 @@ fn backend_candidates(backend: WgpuBackend) -> alloc::vec::Vec<wgpu::Backend> {
 /// one. Locked whenever an instance is created or dropped: the Vulkan loader crashes when
 /// instances come and go on several threads at once.
 static INSTANCES: Mutex<Vec<(wgpu::Backend, wgpu::Instance)>> = Mutex::new(Vec::new());
+
+/// The poisoning of each device registered from a caller's setup, by its
+/// [`WgpuDeviceKind::Existing`] id. Its owner keeps the device's callbacks, so the loss arrives
+/// through [`report_device_lost`] rather than through a callback of ours.
+static REPORTED_LOSSES: Mutex<BTreeMap<u32, PoisonWatch>> = Mutex::new(BTreeMap::new());
 
 /// The adapters `backend` has on this machine, asked through an instance limited to it.
 #[cfg(not(target_family = "wasm"))]
@@ -408,6 +422,10 @@ pub struct WgpuSetup {
 /// Create a [`WgpuDevice`] on an existing [`WgpuSetup`].
 /// Useful when you want to share a device between `CubeCL` and other wgpu-dependent libraries.
 ///
+/// The device stays its owner's: `CubeCL` installs neither an uncaptured-error handler nor a
+/// device-lost callback on it, so the ones its owner set keep receiving its errors. The owner
+/// forwards the device's loss through [`report_device_lost`].
+///
 /// Uses [`AutoCompiler`] with WGSL fallback. Use [`init_device_with_api`] to request a graphics
 /// API explicitly, including native MSL on Metal when `msl` is enabled.
 ///
@@ -494,6 +512,9 @@ pub async fn init_setup_async<G: GraphicsApi>(
 /// validate every native requirement. Each call allocates a new runtime identity;
 /// repeated registration of the same handles is not detected. Register once, then
 /// clone the returned device.
+///
+/// As with [`init_device`], the device's error and device-lost callbacks stay with its owner,
+/// who forwards its loss through [`report_device_lost`].
 pub fn try_init_device(
     setup: WgpuSetup,
     options: RuntimeOptions,
@@ -549,12 +570,46 @@ pub fn try_init_device_with_api<G: GraphicsApi>(
             message: "external wgpu device IDs exhausted".into(),
         })?;
     let device = WgpuDevice::new(WgpuDeviceKind::Existing(id));
-    let server =
-        try_create_server::<AutoCompiler>(setup, options, device.to_id(), requested_backend)?;
+    // The caller owns the device and its callbacks; its loss is reported, not watched for.
+    let poison = PoisonWatch::default();
+    let server = try_create_server::<AutoCompiler>(
+        setup,
+        options,
+        device.to_id(),
+        requested_backend,
+        poison.clone(),
+    )?;
     Client::try_init(device.to_id(), server).map_err(|err| WgpuInitError::Registration {
         message: format!("{device:?}: {err:?}"),
     })?;
+    REPORTED_LOSSES.lock().insert(id, poison);
     Ok(device)
+}
+
+/// Mark a device registered from a caller's [`WgpuSetup`] as lost.
+///
+/// wgpu keeps one device-lost callback and one uncaptured-error handler per device. `CubeCL`
+/// installs its own only on devices it creates, so the owner of a device registered through
+/// [`init_device`] keeps hearing from it, and `CubeCL` does not: forward the device-lost
+/// callback here, and any out-of-memory error after which the owner gives up on the device.
+/// From then on every sync point on `device` returns [`ServerError::DevicePoisoned`] instead
+/// of results the lost device never computed. Only the first reason is kept.
+///
+/// Returns `false`, changing nothing, when `device` was not registered from a setup; a device
+/// `CubeCL` created learns of its own loss.
+///
+/// [`ServerError::DevicePoisoned`]: cubecl_core::server::ServerError::DevicePoisoned
+pub fn report_device_lost(device: &WgpuDevice, reason: impl Into<String>) -> bool {
+    let WgpuDeviceKind::Existing(id) = device.kind else {
+        return false;
+    };
+    match REPORTED_LOSSES.lock().get(&id) {
+        Some(poison) => {
+            poison.poison(reason.into());
+            true
+        }
+        None => false,
+    }
 }
 
 /// Fallible synchronous initialization. Use [`try_init_setup_async`] on wasm.
@@ -597,11 +652,13 @@ pub async fn try_init_setup_async<G: GraphicsApi>(
     let mut selected = device.clone();
     selected.backend = requested_backend;
     let setup = try_create_setup(&selected).await?;
+    let poison = PoisonWatch::watch(&setup.device);
     let server = try_create_server::<AutoCompiler>(
         setup.clone(),
         options,
         device.to_id(),
         requested_backend,
+        poison,
     )?;
     Client::try_init(device.to_id(), server).map_err(|err| WgpuInitError::Registration {
         message: format!("{device:?}: {err:?}"),
@@ -621,11 +678,13 @@ fn runtime_name(backend: wgpu::Backend, options: &WgpuCompilationOptions) -> &'s
     }
 }
 
+/// Create the server for `setup`, whose loss `poison` carries to its streams.
 fn try_create_server<C: WgpuCompiler>(
     setup: WgpuSetup,
     options: RuntimeOptions,
     device_id: DeviceId,
     requested_backend: WgpuBackend,
+    poison: PoisonWatch,
 ) -> Result<WgpuServer<C>, WgpuInitError> {
     let limits = setup.device.limits();
     let adapter_limits = setup.adapter.limits();
@@ -771,6 +830,7 @@ fn try_create_server<C: WgpuCompiler>(
         time_measurement,
         utilities,
         captures,
+        poison,
     ))
 }
 
@@ -1085,6 +1145,7 @@ mod device_tests {
                 RuntimeOptions::default(),
                 selector.to_id(),
                 WgpuBackend::Auto,
+                PoisonWatch::default(),
             ),
             Err(WgpuInitError::InvalidConfiguration { message })
                 if message.contains("MslCompiler") && message.contains("Metal")
@@ -1097,6 +1158,7 @@ mod device_tests {
                 RuntimeOptions::default(),
                 selector.to_id(),
                 WgpuBackend::Metal,
+                PoisonWatch::default(),
             ),
             Err(WgpuInitError::InvalidConfiguration { .. })
         ));

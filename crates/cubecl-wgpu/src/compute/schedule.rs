@@ -131,6 +131,10 @@ impl StreamFactory for WgpuStreamFactory {
 
 impl ScheduledWgpuBackend {
     /// Creates a new `ScheduledWgpuBackend` with the given WGPU device, queue, and configurations.
+    ///
+    /// `poison` is how the device's loss reaches its streams: through the callbacks
+    /// [`PoisonWatch::watch`] installs on a device `CubeCL` created, or from the owner of one it
+    /// did not.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: wgpu::Device,
@@ -143,14 +147,13 @@ impl ScheduledWgpuBackend {
         logger: Arc<ServerLogger>,
         use_vulkan_compiler: bool,
         captures: DeviceCaptures,
+        poison: PoisonWatch,
     ) -> Self {
         // One budget per device. Only Metal caps counter sample buffers; others go unbounded.
         let timing_budget = Arc::new(match backend {
             wgpu::Backend::Metal => TimestampQuerySetBudget::metal(),
             _ => TimestampQuerySetBudget::unbounded(),
         });
-
-        let poison = PoisonWatch::watch(&device);
 
         // Only Vulkan's integrated GPUs map their buffers, and a mapped write has to see the writes
         // every stream queued.

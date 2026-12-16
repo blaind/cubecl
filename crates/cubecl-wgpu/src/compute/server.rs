@@ -4,6 +4,7 @@ use cubecl_server::kernel::DebugInformation;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
+use super::device_poison::PoisonWatch;
 use super::graph::WgpuGraph;
 use super::storage::{WgpuResource, WgpuStorage};
 use crate::WgpuCompiler;
@@ -140,6 +141,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         timing_method: TimingMethod,
         utilities: ServerUtilities,
         captures: DeviceCaptures,
+        poison: PoisonWatch,
     ) -> Self {
         #[cfg(feature = "spirv")]
         let adapter_info = device.adapter_info();
@@ -154,6 +156,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
             utilities.logger.clone(),
             compilation_options.supports_vulkan_compiler,
             captures,
+            poison,
         );
 
         let config = CubeClRuntimeConfig::get();
