@@ -1,5 +1,6 @@
 use crate::{memory_management::ManagedMemoryBinding, server::IoError, storage_id_type};
 use core::fmt::Debug;
+use cubecl_environment::backtrace::BackTrace;
 
 // This ID is used to map a handle to its actual data.
 storage_id_type!(StorageId);
@@ -90,6 +91,18 @@ pub trait ComputeStorage: Send {
 
     /// Allocates `size` units of memory and returns a handle to it
     fn alloc(&mut self, size: u64) -> Result<StorageHandle, IoError>;
+
+    /// Registers a resource allocated outside this storage and returns a handle to it.
+    ///
+    /// The storage holds the resource until [`dealloc`](Self::dealloc) is called for the
+    /// returned id, and never counts it in [`bytes_allocated`](Self::bytes_allocated): the
+    /// memory stays its owner's. Storages that cannot adopt resources refuse.
+    fn register_external(&mut self, resource: Self::Resource) -> Result<StorageHandle, IoError> {
+        let _ = resource;
+        Err(IoError::UnsupportedIoOperation {
+            backtrace: BackTrace::capture(),
+        })
+    }
 
     /// Deallocates the memory pointed by the given storage id.
     ///

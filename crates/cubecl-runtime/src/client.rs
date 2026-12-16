@@ -489,6 +489,41 @@ impl Client {
             .unwrap_or_resume()
     }
 
+    /// Registers a resource allocated outside the runtime and returns a handle to it, without
+    /// copying.
+    ///
+    /// The resource must live on this client's device. The handle is used like any other;
+    /// the runtime holds the resource until the handle and every binding derived from it are
+    /// dropped and a [memory cleanup](Self::memory_cleanup) hands it back to its owner.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::ServiceMismatch`] when this client's server is not an `S`, and whatever
+    /// the server refuses: a resource that does not meet its requirements, or a runtime that
+    /// cannot adopt resources at all.
+    pub fn register_external<S: ServerStorage>(
+        &self,
+        resource: <S::Storage as ComputeStorage>::Resource,
+    ) -> Result<Handle, ServerError> {
+        let stream_id = self.stream_id();
+        if !self.is_service::<S>() {
+            return Err(ServerError::ServiceMismatch {
+                client: format!("{}", self.service_id()),
+                requested: String::from(core::any::type_name::<S>()),
+                backtrace: BackTrace::capture(),
+            });
+        }
+
+        self.device
+            .submit_blocking(move |server| {
+                let server = (server as &mut dyn Any)
+                    .downcast_mut::<S>()
+                    .expect("is_service passed, so this is the server's type");
+                server.register_external(resource, stream_id)
+            })
+            .unwrap_or_resume()
+    }
+
     fn do_create_from_slices(
         &self,
         descriptors: Vec<MemoryLayoutDescriptor>,

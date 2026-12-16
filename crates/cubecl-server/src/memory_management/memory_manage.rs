@@ -1,8 +1,8 @@
 use super::{
-    DEDICATED_POOL_POS, ManagedMemoryBinding, ManagedMemoryDescriptor, ManagedMemoryHandle,
-    MemoryAllocationMode, MemoryConfiguration, MemoryLocation, MemoryPoolsReport,
-    PERSISTENT_POOL_POS, PageGuard,
-    memory_pool::{DirectPool, MemoryPool, PageMapping, PersistentPool},
+    DEDICATED_POOL_POS, EXTERNAL_POOL_POS, ManagedMemoryBinding, ManagedMemoryDescriptor,
+    ManagedMemoryHandle, MemoryAllocationMode, MemoryConfiguration, MemoryLocation,
+    MemoryPoolsReport, PERSISTENT_POOL_POS, PageGuard,
+    memory_pool::{DirectPool, ExternalPool, MemoryPool, PageMapping, PersistentPool},
 };
 use crate::{
     config::{
@@ -24,12 +24,13 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::sync::Arc;
 use cubecl_ir::MemoryDeviceProperties;
 
-/// Which pool a slice's location routes to: the two fixed sentinels, or a
+/// Which pool a slice's location routes to: the three fixed sentinels, or a
 /// dynamic pool by index.
 #[derive(Clone, Copy)]
 enum PoolPosition {
     Persistent,
     Dedicated,
+    External,
     Dynamic(u8),
 }
 
@@ -38,6 +39,7 @@ impl PoolPosition {
         match pool {
             PERSISTENT_POOL_POS => PoolPosition::Persistent,
             DEDICATED_POOL_POS => PoolPosition::Dedicated,
+            EXTERNAL_POOL_POS => PoolPosition::External,
             index => PoolPosition::Dynamic(index),
         }
     }
@@ -82,6 +84,10 @@ pub struct MemoryManagement<Storage> {
     /// Allocations made under [`MemoryAllocationMode::Dedicated`]: each its own
     /// device allocation, returned to the driver on the tick after it is freed.
     dedicated: DirectPool,
+    /// Storage registered from outside (see
+    /// [`register_external`](Self::register_external)): never reserved from,
+    /// and handed back by an explicit cleanup once nothing holds it.
+    external: ExternalPool,
     pools: DynamicMemory,
     storage: Storage,
     alloc_reserve_count: u64,
@@ -163,6 +169,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
             ),
             // A watermark of zero: every free slice goes back on the next tick.
             dedicated: DirectPool::new(properties.alignment, DEDICATED_POOL_POS, Some(0)),
+            external: ExternalPool::new(EXTERNAL_POOL_POS),
             pools,
             storage,
             alloc_reserve_count: 0,
@@ -234,6 +241,13 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
             self.storage.flush();
         }
 
+        self.external.cleanup(
+            &mut self.storage,
+            self.alloc_reserve_count,
+            cleanup,
+            failures,
+        );
+
         self.pools.cleanup(
             &mut self.storage,
             self.alloc_reserve_count,
@@ -277,6 +291,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
         match PoolPosition::new(location.pool) {
             PoolPosition::Persistent => Ok(&self.persistent),
             PoolPosition::Dedicated => Ok(&self.dedicated),
+            PoolPosition::External => Ok(&self.external),
             PoolPosition::Dynamic(index) => self
                 .pools
                 .pool(index)
@@ -289,6 +304,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
         match PoolPosition::new(location.pool) {
             PoolPosition::Persistent => Ok(&mut self.persistent),
             PoolPosition::Dedicated => Ok(&mut self.dedicated),
+            PoolPosition::External => Ok(&mut self.external),
             PoolPosition::Dynamic(index) => self
                 .pools
                 .pool_mut(index)
@@ -357,6 +373,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
         match PoolPosition::new(location.pool) {
             PoolPosition::Persistent => self.persistent.materialize(&mut self.storage, binding),
             PoolPosition::Dedicated => self.dedicated.materialize(&mut self.storage, binding),
+            PoolPosition::External => self.external.materialize(&mut self.storage, binding),
             PoolPosition::Dynamic(_) => self.pools.materialize(&mut self.storage, binding),
         }
     }
@@ -542,6 +559,25 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
         }
     }
 
+    /// Register a resource allocated outside this memory and return the
+    /// handle that owns it.
+    ///
+    /// The handle resolves like a reserved one, but its storage stays the
+    /// owner's: it never serves a reservation and never moves, and once
+    /// nothing holds it, an explicit cleanup hands it back to the storage.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the storage refuses: a resource that does not meet its
+    /// requirements, or a storage that cannot adopt resources at all.
+    pub fn register_external(
+        &mut self,
+        resource: Storage::Resource,
+    ) -> Result<ManagedMemoryHandle, IoError> {
+        let storage = self.storage.register_external(resource)?;
+        Ok(self.external.register(storage))
+    }
+
     /// Fetch the storage used by the memory manager.
     ///
     /// # Notes
@@ -564,6 +600,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
             dynamic: self.pools.report(),
             persistent: self.persistent.report(),
             dedicated: self.dedicated.report(),
+            external: self.external.report(),
         }
     }
 

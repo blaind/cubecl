@@ -127,6 +127,9 @@ pub enum MemoryPoolKind {
     Direct,
     /// Exact-fit slices that are reused only by identical size.
     Persistent,
+    /// Storage allocated outside the runtime and registered with it: never
+    /// reserved from, and handed back to its owner once nothing uses it.
+    External,
 }
 
 /// A structured snapshot of one memory pool: its shape, its current usage, and
@@ -207,6 +210,8 @@ pub struct MemoryPoolsReport {
     pub persistent: MemoryPoolReport,
     /// The dedicated allocations, each its own device allocation.
     pub dedicated: MemoryPoolReport,
+    /// The registered external storage, owned outside the runtime.
+    pub external: MemoryPoolReport,
 }
 
 impl MemoryReport {
@@ -237,7 +242,7 @@ impl MemoryPoolsReport {
     pub fn usage(&self) -> MemoryUsage {
         self.dynamic
             .iter()
-            .chain([&self.persistent, &self.dedicated])
+            .chain([&self.persistent, &self.dedicated, &self.external])
             .fold(MemoryUsage::default(), |usage, pool| {
                 usage.combine(pool.usage.clone())
             })
@@ -296,6 +301,7 @@ mod tests {
                 dynamic: vec![pool(bytes)],
                 persistent: pool(bytes),
                 dedicated: pool(bytes),
+                external: pool(bytes),
             },
             auxiliary: Vec::new(),
         }
@@ -307,9 +313,9 @@ mod tests {
         let report = MemoryReport {
             streams: vec![stream(0, 1), stream(1, 10)],
         };
-        assert_eq!(report.streams[0].usage().bytes_in_use, 3);
-        assert_eq!(report.usage().bytes_in_use, 33);
-        assert_eq!(report.usage().number_allocs, 6);
+        assert_eq!(report.streams[0].usage().bytes_in_use, 4);
+        assert_eq!(report.usage().bytes_in_use, 44);
+        assert_eq!(report.usage().number_allocs, 8);
     }
 
     /// The memories a runtime keeps for itself count toward the stream.
@@ -320,6 +326,6 @@ mod tests {
             name: "staging".to_string(),
             pools: stream(0, 10).pools,
         });
-        assert_eq!(report.usage().bytes_in_use, 33);
+        assert_eq!(report.usage().bytes_in_use, 44);
     }
 }

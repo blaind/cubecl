@@ -854,6 +854,24 @@ pub trait ServerStorage: Server {
         binding: BufferBinding,
         stream_id: StreamId,
     ) -> Result<ManagedResource<<Self::Storage as ComputeStorage>::Resource>, ServerError>;
+
+    /// Registers a resource allocated outside the server and returns a handle to it.
+    ///
+    /// The handle is used like any other: bound to kernels, read, written and sliced. Only
+    /// the storage stays its owner's: the server holds the resource until the handle and
+    /// every binding derived from it are dropped and a [memory cleanup](Server::memory_cleanup)
+    /// hands it back, and never reuses it for another allocation. Unsupported by default.
+    fn register_external(
+        &mut self,
+        resource: <Self::Storage as ComputeStorage>::Resource,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        let _ = (resource, stream_id);
+        Err(IoError::UnsupportedIoOperation {
+            backtrace: BackTrace::capture(),
+        }
+        .into())
+    }
 }
 
 /// An ID unique to any unordered combination of devices.
@@ -1301,6 +1319,16 @@ pub enum IoError {
     /// sticky (an illegal address, a trap, a hardware fault, etc.)
     #[error("The device is poisoned: {0}")]
     DevicePoisoned(#[from] DevicePoison),
+
+    /// A resource registered from outside the runtime does not meet its requirements.
+    #[error("the registered resource is invalid: {reason}\n{backtrace}")]
+    InvalidResource {
+        /// Why the resource was refused.
+        reason: Reason,
+        /// The backtrace.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
 
     /// Unknown error happened during execution
     #[error("Unknown error happened during execution: {description}\n{backtrace}")]
