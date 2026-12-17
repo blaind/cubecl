@@ -494,7 +494,10 @@ impl Client {
     ///
     /// The resource must live on this client's device. The handle is used like any other;
     /// the runtime holds the resource until the handle and every binding derived from it are
-    /// dropped and a [memory cleanup](Self::memory_cleanup) hands it back to its owner.
+    /// dropped and a [memory cleanup](Self::memory_cleanup) hands it back to its owner. But no
+    /// handle of it, not even one held alone, is [mutable in place](Handle::can_mut), so an
+    /// operation never puts its output over the owner's data, while a [write](Self::write) or a
+    /// launch aimed at the handle writes the owner's memory.
     ///
     /// # Errors
     ///

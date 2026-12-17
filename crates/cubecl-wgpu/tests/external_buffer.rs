@@ -266,6 +266,61 @@ fn a_released_buffer_goes_back_with_its_retention() {
     assert_eq!(owner_read(setup, &buffer), vec![0.0; LEN]);
 }
 
+/// The owner's data is not the runtime's to overwrite: no handle of a registration, even one held
+/// alone, is mutable in place, which is what lets an operation write its output over an input. A
+/// write aimed at the registration still lands, and dropping its last handle still releases it.
+#[test]
+fn a_registered_buffer_is_never_mutable_in_place() {
+    let (setup, device) = runtime();
+    let client = <WgpuRuntime>::client(&device);
+    let buffer = buffer(setup, VIEW, USAGE);
+    if refused_without_address(&client, &buffer) {
+        return;
+    }
+    let lease = Arc::new(Lease);
+    let retained = Arc::downgrade(&lease);
+
+    let handle = client
+        .register_external::<Server>(WgpuResource::from_external_buffer_with_retention(
+            buffer.clone(),
+            0,
+            VIEW,
+            lease,
+        ))
+        .expect("a valid view registers");
+    assert!(!handle.can_mut(), "the registration's only handle");
+    let clone = handle.clone();
+    drop(handle);
+    assert!(!clone.can_mut(), "a clone left on its own");
+    let upper = clone.offset_start(VIEW / 2);
+    assert!(!upper.can_mut(), "a view into it");
+
+    let scratch = client.empty(VIEW as usize);
+    block_on(client.sync()).expect("the reservation lands");
+    assert!(scratch.can_mut(), "the runtime's own allocation still is");
+
+    let written: Vec<f32> = (0..LEN / 2).map(|i| 100.0 + i as f32).collect();
+    client.write(
+        &upper,
+        Bytes::from_bytes_vec(f32::as_bytes(&written).to_vec()),
+    );
+    block_on(client.sync()).expect("the write lands");
+    let mut expected = vec![0.0; LEN];
+    expected[LEN / 2..].copy_from_slice(&written);
+    assert_eq!(
+        owner_read(setup, &buffer),
+        expected,
+        "the write landed in place"
+    );
+
+    drop(upper);
+    client.memory_cleanup().unwrap();
+    assert!(
+        retained.upgrade().is_none(),
+        "the cleanup handed it back once its last handle was dropped"
+    );
+}
+
 #[test]
 fn an_invalid_view_is_refused() {
     let (setup, device) = runtime();

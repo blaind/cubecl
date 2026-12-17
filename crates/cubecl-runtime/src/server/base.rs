@@ -860,7 +860,8 @@ pub trait ServerStorage: Server {
     /// The handle is used like any other: bound to kernels, read, written and sliced. Only
     /// the storage stays its owner's: the server holds the resource until the handle and
     /// every binding derived from it are dropped and a [memory cleanup](Server::memory_cleanup)
-    /// hands it back, and never reuses it for another allocation. Unsupported by default.
+    /// hands it back, never reuses it for another allocation, and no handle of it is
+    /// [mutable in place](Handle::can_mut). Unsupported by default.
     fn register_external(
         &mut self,
         resource: <Self::Storage as ComputeStorage>::Resource,

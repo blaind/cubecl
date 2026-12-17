@@ -133,6 +133,13 @@ impl ManagedMemoryDescriptor {
         self.location().init != 0
     }
 
+    /// Whether this is storage [registered](crate::client::Client::register_external) from outside
+    /// the runtime.
+    #[doc(hidden)]
+    pub fn is_external(&self) -> bool {
+        self.location().pool == super::EXTERNAL_POOL_POS
+    }
+
     #[doc(hidden)]
     pub fn slice(&self) -> usize {
         self.location().slice as usize
@@ -215,9 +222,11 @@ impl ManagedMemoryHandle {
         &self.descriptor
     }
 
-    /// Return whether the current handle can be modified in-place.
+    /// Return whether the current handle can be modified in-place: never for storage
+    /// [registered](crate::client::Client::register_external) from outside, whose contents are
+    /// its owner's.
     pub fn can_mut(&self) -> bool {
-        Arc::strong_count(&self.handle_count) <= 2
+        Arc::strong_count(&self.handle_count) <= 2 && !self.descriptor.is_external()
     }
 
     /// Whether a [binding](Self::binding) is out: something holds the

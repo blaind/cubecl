@@ -251,6 +251,22 @@ mod tests {
         assert!(pool.try_reserve(64, &mut failures).is_none());
     }
 
+    /// The owner's data is not an output to reuse: a registration's handle never offers itself
+    /// for an in-place write, alone or not, while it still lets its storage go once dropped.
+    #[test]
+    fn registered_storage_is_never_mutable_in_place() {
+        let mut pool = ExternalPool::new(EXTERNAL_POOL_POS);
+        let mut log = ReleaseLog::default();
+        let mut failures = ErrorGraph::default();
+        let handle = pool.register(storage(64));
+
+        assert!(!handle.can_mut(), "held by its pool and one user");
+        drop(handle);
+
+        pool.cleanup(&mut log, 0, Cleanup::Explicit, &mut failures);
+        assert_eq!(log.released.len(), 1, "released once nothing holds it");
+    }
+
     #[test]
     fn explicit_cleanup_releases_free_storage_and_keeps_live_locations() {
         let mut pool = ExternalPool::new(EXTERNAL_POOL_POS);
