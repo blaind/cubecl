@@ -40,6 +40,27 @@ impl MemoryUsage {
     }
 }
 
+/// What a [release of unused external storage](crate::client::Client::release_unused_external)
+/// handed back, and what it left registered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExternalRelease {
+    /// Registrations handed back to their owners.
+    pub released: u64,
+    /// Registrations still held by a handle, a binding or a graph, which a later release hands
+    /// back once nothing holds them.
+    pub remaining: u64,
+}
+
+impl ExternalRelease {
+    /// The combined outcome of two releases, such as those of two streams (summing them).
+    pub fn combine(&self, other: ExternalRelease) -> ExternalRelease {
+        ExternalRelease {
+            released: self.released + other.released,
+            remaining: self.remaining + other.remaining,
+        }
+    }
+}
+
 #[derive(new)]
 #[doc(hidden)]
 pub struct BytesFormat {

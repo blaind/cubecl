@@ -9,7 +9,8 @@ use crate::{
     kernel::CubeKernel,
     logging::ServerLogger,
     memory_management::{
-        ManagedMemoryHandle, ManagedMemoryId, MemoryAllocationMode, StreamMemoryReport,
+        ExternalRelease, ManagedMemoryHandle, ManagedMemoryId, MemoryAllocationMode,
+        StreamMemoryReport,
     },
     poison::DevicePoison,
     server::{BufferBinding, KernelResource},
@@ -411,6 +412,22 @@ pub enum ServerError {
         backtrace: BackTrace,
     },
 
+    /// The call was refused because a stream of the device is recording a
+    /// graph, before it changed anything. Nothing is wrong: retry once the
+    /// recording seals. Its own variant rather than a `Generic` reason, so a
+    /// caller that repeats the call, such as a release of unused external
+    /// storage every frame, can tell "later" apart from a failure.
+    #[error(
+        "{operation} was refused while a stream records a graph; retry once the recording seals\nBacktrace:\n{backtrace}"
+    )]
+    GraphRecording {
+        /// The call that was refused.
+        operation: String,
+        /// The backtrace for this error.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
     /// A handle from one service was handed to a client of another: memory
     /// coordinates mean nothing there, so nothing was run.
     #[error("A handle of {handle} was used on {client}\nBacktrace:\n{backtrace}")]
@@ -577,6 +594,15 @@ impl ServerError {
             Self::Unwritten { root, .. } => root.is_device_poisoned(),
             Self::Several { errors, .. } => errors.iter().any(Self::is_device_poisoned),
             _ => false,
+        }
+    }
+
+    /// The refusal of `operation` while a stream records a graph: see
+    /// [`GraphRecording`](Self::GraphRecording).
+    pub fn graph_recording(operation: impl Into<String>) -> Self {
+        Self::GraphRecording {
+            operation: operation.into(),
+            backtrace: BackTrace::capture(),
         }
     }
 
@@ -810,7 +836,8 @@ pub trait Server:
 
     /// Hand back every resource [registered](ServerStorage::register_external) from outside
     /// that nothing holds any more, on every stream of the device, and leave the rest of the
-    /// memory as it is. `stream_id` is the caller's stream.
+    /// memory as it is. Returns how many registrations went back and how many stay, summed
+    /// over the device's streams. `stream_id` is the caller's stream.
     ///
     /// # Guarantees
     ///
@@ -824,11 +851,14 @@ pub trait Server:
     ///
     /// # Errors
     ///
-    /// Refused while a stream records a graph, before anything is released: a recording holds
-    /// the resources it records until it seals.
-    fn release_unused_external(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+    /// [`ServerError::GraphRecording`] while a stream records a graph, before anything is
+    /// released: a recording holds the resources it records until it seals. Retry later.
+    fn release_unused_external(
+        &mut self,
+        stream_id: StreamId,
+    ) -> Result<ExternalRelease, ServerError> {
         let _ = stream_id;
-        Ok(())
+        Ok(ExternalRelease::default())
     }
 
     /// Enable collecting timestamps.

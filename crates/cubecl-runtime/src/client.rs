@@ -3,7 +3,7 @@ use crate::{
     id::{GraphId, KernelId},
     kernel::CubeKernel,
     logging::ProfileLevel,
-    memory_management::{MemoryAllocationMode, MemoryReport, MemoryScope},
+    memory_management::{ExternalRelease, MemoryAllocationMode, MemoryReport, MemoryScope},
     server::{
         BufferBinding, Collective, CommunicationId, CopyDescriptor, CubeCount, Handle,
         KernelArguments, KernelResource, MemoryLayout, MemoryLayoutDescriptor,
@@ -1603,25 +1603,32 @@ impl Client {
     }
 
     /// Hand back every resource [registered](Self::register_external) from outside that nothing
-    /// holds any more, on every stream, and leave the rest of the memory where it is.
+    /// holds any more, on every stream, and leave the rest of the memory where it is. Returns how
+    /// many registrations went back and how many stay.
     ///
     /// A [memory cleanup](Self::memory_cleanup) hands these back too, but it also empties every
     /// pool, so the work that follows allocates its memory again. This releases external storage
     /// alone, cheaply enough for a caller that registers buffers every frame to release them
     /// every frame.
     ///
+    /// The call is device-wide: it also hands back the unused registrations that other code,
+    /// such as another library, made on the same device, and counts them. Nothing holds those
+    /// either, so releasing them early is harmless.
+    ///
     /// # Guarantees
     ///
     /// - Work already queued on a resource this hands back, on any stream, is submitted before
     ///   the resource goes back, so the owner's later submissions to the same queue run after it.
+    ///   The call does not wait for that work to finish.
     /// - A registration that a handle, a binding or a graph still holds stays registered, for a
     ///   later call to release.
     ///
     /// # Errors
     ///
-    /// Refused while a stream records a graph, before anything is released: a recording holds
-    /// the resources it records until it seals.
-    pub fn release_unused_external(&self) -> Result<(), ServerError> {
+    /// [`ServerError::GraphRecording`] while a stream records a graph, before anything is
+    /// released: a recording holds the resources it records until it seals. This means "retry
+    /// later", not a failure: a caller that releases every frame tries again on the next one.
+    pub fn release_unused_external(&self) -> Result<ExternalRelease, ServerError> {
         let stream_id = self.stream_id();
         self.device
             .submit_blocking(move |server| server.release_unused_external(stream_id))

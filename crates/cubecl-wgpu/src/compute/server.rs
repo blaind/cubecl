@@ -37,7 +37,7 @@ use cubecl_server::compiler::CompilationRecording;
 #[cfg(feature = "spirv")]
 use cubecl_server::compiler::{KernelCacheKey, compilation_store, store_compiled};
 use cubecl_server::memory_management::{
-    ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
+    ExternalRelease, ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
     relocation::{RelocatingStreams, RelocationReason},
 };
 use cubecl_server::{
@@ -725,7 +725,10 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         self.scheduler.relocating(stream_id).reclaim()
     }
 
-    fn release_unused_external(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+    fn release_unused_external(
+        &mut self,
+        stream_id: StreamId,
+    ) -> Result<ExternalRelease, ServerError> {
         // A recording holds the resources it records without a binding the pool can see, so a
         // release under it would hand back a buffer the graph still uses. Refuse before anything
         // runs, so a refused call changes nothing.
@@ -736,20 +739,18 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             .device()
             .any_recording()
         {
-            return Err(ServerError::graph_state(
-                "release_unused_external: a stream is recording a graph, which holds the \
-                 external storage it records until it seals",
-            ));
+            return Err(ServerError::graph_recording("release_unused_external"));
         }
         // Any stream's queued tasks may hold a registration. Run and submit them all, so none
         // still holds it and its work reaches the queue before the owner gets it back.
         self.scheduler.flush_all();
         let stream_ids: Vec<_> = self.scheduler.stream_ids().collect();
+        let mut outcome = ExternalRelease::default();
         for stream_id in stream_ids {
             let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
-            stream.memory.release_unused_external(failures);
+            outcome = outcome.combine(stream.memory.release_unused_external(failures));
         }
-        Ok(())
+        Ok(outcome)
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {

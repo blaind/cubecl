@@ -1,6 +1,7 @@
 use super::{ManagedMemoryBinding, ManagedMemoryHandle, MemoryPool, PageMapping, Slice};
 use crate::memory_management::{
-    Cleanup, ErrorGraph, MemoryLocation, MemoryPoolKind, MemoryPoolReport, MemoryUsage, PageGuard,
+    Cleanup, ErrorGraph, ExternalRelease, MemoryLocation, MemoryPoolKind, MemoryPoolReport,
+    MemoryUsage, PageGuard,
 };
 use crate::server::IoError;
 use crate::storage::{ComputeStorage, StorageHandle};
@@ -68,6 +69,30 @@ impl ExternalPool {
         self.largest_alloc = self.largest_alloc.max(size);
 
         handle
+    }
+
+    /// Hand every slice nothing holds back to the storage, which is what an
+    /// explicit cleanup does, and count the slices handed back and the ones
+    /// that stay.
+    pub fn release_unused<Storage: ComputeStorage>(
+        &mut self,
+        storage: &mut Storage,
+        failures: &mut ErrorGraph,
+    ) -> ExternalRelease {
+        let mut outcome = ExternalRelease::default();
+        for (index, entry) in self.slices.iter_mut().enumerate() {
+            let Some(slice) = entry else { continue };
+            if !slice.is_free() {
+                outcome.remaining += 1;
+                continue;
+            }
+            storage.dealloc(slice.storage.id);
+            slice.tainted.clear(failures);
+            *entry = None;
+            self.vacant.push(index);
+            outcome.released += 1;
+        }
+        outcome
     }
 
     /// A structured snapshot of the pool: shape, usage, high-water marks.
@@ -184,19 +209,8 @@ impl MemoryPool for ExternalPool {
         cleanup: Cleanup,
         failures: &mut ErrorGraph,
     ) {
-        if cleanup == Cleanup::Periodic {
-            return;
-        }
-
-        for (index, entry) in self.slices.iter_mut().enumerate() {
-            let Some(slice) = entry else { continue };
-            if !slice.is_free() {
-                continue;
-            }
-            storage.dealloc(slice.storage.id);
-            slice.tainted.clear(failures);
-            *entry = None;
-            self.vacant.push(index);
+        if cleanup == Cleanup::Explicit {
+            self.release_unused(storage, failures);
         }
     }
 }

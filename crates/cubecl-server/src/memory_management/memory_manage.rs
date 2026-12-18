@@ -1,7 +1,7 @@
 use super::{
-    DEDICATED_POOL_POS, EXTERNAL_POOL_POS, ManagedMemoryBinding, ManagedMemoryDescriptor,
-    ManagedMemoryHandle, MemoryAllocationMode, MemoryConfiguration, MemoryLocation,
-    MemoryPoolsReport, PERSISTENT_POOL_POS, PageGuard,
+    DEDICATED_POOL_POS, EXTERNAL_POOL_POS, ExternalRelease, ManagedMemoryBinding,
+    ManagedMemoryDescriptor, ManagedMemoryHandle, MemoryAllocationMode, MemoryConfiguration,
+    MemoryLocation, MemoryPoolsReport, PERSISTENT_POOL_POS, PageGuard,
     memory_pool::{DirectPool, ExternalPool, MemoryPool, PageMapping, PersistentPool},
 };
 use crate::{
@@ -583,19 +583,16 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
     }
 
     /// Hand every [registered](Self::register_external) storage that nothing
-    /// holds back to the storage, and leave every other pool as it is.
+    /// holds back to the storage, leave every other pool as it is, and return
+    /// how many registrations went back and how many stay.
     ///
     /// What an explicit [cleanup](Self::cleanup) does to external storage,
     /// without emptying the pools the memory reserves from, so the next
     /// reservations find the pages they used before.
-    pub fn release_unused_external(&mut self, failures: &mut ErrorGraph) {
-        self.external.cleanup(
-            &mut self.storage,
-            self.alloc_reserve_count,
-            Cleanup::Explicit,
-            failures,
-        );
+    pub fn release_unused_external(&mut self, failures: &mut ErrorGraph) -> ExternalRelease {
+        let outcome = self.external.release_unused(&mut self.storage, failures);
         self.storage.flush();
+        outcome
     }
 
     /// Fetch the storage used by the memory manager.
@@ -1018,8 +1015,15 @@ mod tests {
         let reserved = managed_bytes_reserved(&memory);
         assert!(reserved > one_page, "the freed allocation keeps a page");
 
-        memory.release_unused_external(&mut failures);
+        let outcome = memory.release_unused_external(&mut failures);
 
+        assert_eq!(
+            outcome,
+            ExternalRelease {
+                released: 1,
+                remaining: 2
+            }
+        );
         assert_eq!(
             memory.storage().returned,
             [unused_id],
@@ -1032,6 +1036,16 @@ mod tests {
         assert_eq!(external.usage.bytes_reserved, 128 + 256);
         assert!(memory.get_storage(held.clone().binding()).is_ok());
         assert!(memory.get_storage(bound.clone()).is_ok());
+
+        // Nothing more to release while the handle and the binding hold theirs.
+        assert_eq!(
+            memory.release_unused_external(&mut failures),
+            ExternalRelease {
+                released: 0,
+                remaining: 2
+            }
+        );
+        assert_eq!(memory.storage().returned.len(), 1);
 
         // An explicit cleanup releases external storage too, and also the free page.
         drop((held, bound));

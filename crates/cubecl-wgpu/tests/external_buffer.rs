@@ -13,7 +13,7 @@ use cubecl_core::prelude::*;
 use cubecl_core::server::Handle;
 use cubecl_environment::future::block_on;
 use cubecl_server::client::Client;
-use cubecl_server::memory_management::{MemoryPoolReport, MemoryScope};
+use cubecl_server::memory_management::{ExternalRelease, MemoryPoolReport, MemoryScope};
 use cubecl_server::runtime::Runtime;
 use cubecl_server::server::{IoError, ServerError};
 use cubecl_wgpu::{
@@ -405,9 +405,16 @@ fn releasing_unused_registrations_leaves_the_pools_alone() {
     double_in_place(&client, &kept_handle);
     drop(handle);
 
-    client
+    let outcome = client
         .release_unused_external()
         .expect("nothing records a graph");
+    assert_eq!(
+        outcome,
+        ExternalRelease {
+            released: 1,
+            remaining: 1
+        }
+    );
     assert!(
         released_claim.upgrade().is_none(),
         "nothing held the registration"
@@ -438,14 +445,26 @@ fn releasing_unused_registrations_leaves_the_pools_alone() {
     assert_eq!(f32::from_bytes(&read), doubled.as_slice());
 
     drop(kept_handle);
-    client
+    let outcome = client
         .release_unused_external()
         .expect("nothing records a graph");
+    assert_eq!(
+        outcome,
+        ExternalRelease {
+            released: 1,
+            remaining: 0
+        }
+    );
     assert!(
         kept_claim.upgrade().is_none(),
         "released once its handle went"
     );
     assert_eq!(external_pool(&client).pages, 0);
+    assert_eq!(
+        client.release_unused_external().expect("nothing records"),
+        ExternalRelease::default(),
+        "each registration goes back once"
+    );
     assert_eq!(kept.read(setup), doubled, "the owner's data, in place");
 
     client.memory_cleanup().unwrap();
@@ -455,8 +474,9 @@ fn releasing_unused_registrations_leaves_the_pools_alone() {
     );
 }
 
-/// A graph holds the registrations it recorded. A release while it records is refused and hands
-/// back nothing, and once sealed, the graph keeps its registration until it is dropped.
+/// A graph holds the registrations it recorded. A release while it records is refused as "retry
+/// later" and hands back nothing, and once sealed, the graph keeps its registration until it is
+/// dropped.
 #[test]
 fn a_graph_keeps_its_registration_until_dropped() {
     let (setup, device) = runtime();
@@ -489,8 +509,10 @@ fn a_graph_keeps_its_registration_until_dropped() {
     double_in_place(&client, &handle);
     let refused = client.release_unused_external();
     let graph = client.stop_capture().expect("the recording seals");
-    let reason = refused.expect_err("refused while recording").to_string();
-    assert!(reason.contains("recording a graph"), "{reason}");
+    assert!(
+        matches!(refused, Err(ServerError::GraphRecording { .. })),
+        "{refused:?}"
+    );
     assert!(
         unused_claim.upgrade().is_some(),
         "a refused release hands nothing back"
@@ -501,9 +523,17 @@ fn a_graph_keeps_its_registration_until_dropped() {
     assert_eq!(f32::from_bytes(&read), quadrupled.as_slice());
 
     drop(handle);
-    client
+    let outcome = client
         .release_unused_external()
         .expect("nothing records a graph");
+    assert_eq!(
+        outcome,
+        ExternalRelease {
+            released: 1,
+            remaining: 1
+        },
+        "the retry hands back what the refusal kept"
+    );
     assert!(unused_claim.upgrade().is_none(), "nothing held it");
     assert!(
         recorded_claim.upgrade().is_some(),
@@ -511,9 +541,16 @@ fn a_graph_keeps_its_registration_until_dropped() {
     );
 
     drop(graph);
-    client
+    let outcome = client
         .release_unused_external()
         .expect("nothing records a graph");
+    assert_eq!(
+        outcome,
+        ExternalRelease {
+            released: 1,
+            remaining: 0
+        }
+    );
     assert!(
         recorded_claim.upgrade().is_none(),
         "released once the graph went"
