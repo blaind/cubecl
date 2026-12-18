@@ -725,6 +725,33 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         self.scheduler.relocating(stream_id).reclaim()
     }
 
+    fn release_unused_external(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        // A recording holds the resources it records without a binding the pool can see, so a
+        // release under it would hand back a buffer the graph still uses. Refuse before anything
+        // runs, so a refused call changes nothing.
+        if self
+            .scheduler
+            .stream(&stream_id)
+            .capturing
+            .device()
+            .any_recording()
+        {
+            return Err(ServerError::graph_state(
+                "release_unused_external: a stream is recording a graph, which holds the \
+                 external storage it records until it seals",
+            ));
+        }
+        // Any stream's queued tasks may hold a registration. Run and submit them all, so none
+        // still holds it and its work reaches the queue before the owner gets it back.
+        self.scheduler.flush_all();
+        let stream_ids: Vec<_> = self.scheduler.stream_ids().collect();
+        for stream_id in stream_ids {
+            let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
+            stream.memory.release_unused_external(failures);
+        }
+        Ok(())
+    }
+
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
         self.scheduler.execute_streams(vec![stream_id]);
         let stream = self.scheduler.stream(&stream_id);

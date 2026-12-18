@@ -106,7 +106,10 @@ impl WgpuResource {
     /// Holding a [`wgpu::Buffer`] keeps the buffer, not the owner's claim on it: an engine may
     /// hand a buffer it considers free to someone else. `retention` stands for that claim. The
     /// runtime drops it once the registered handle and every binding derived from it are gone,
-    /// the work queued against the buffer was submitted, and a memory cleanup released it.
+    /// the work queued against the buffer was submitted, and a
+    /// [memory cleanup](cubecl_server::client::Client::memory_cleanup) or
+    /// [`release_unused_external`](cubecl_server::client::Client::release_unused_external)
+    /// released it.
     pub fn from_external_buffer_with_retention<T: Send + Sync + 'static>(
         buffer: wgpu::Buffer,
         offset: u64,

@@ -86,7 +86,9 @@ pub struct MemoryManagement<Storage> {
     dedicated: DirectPool,
     /// Storage registered from outside (see
     /// [`register_external`](Self::register_external)): never reserved from,
-    /// and handed back by an explicit cleanup once nothing holds it.
+    /// and handed back by an explicit cleanup or
+    /// [`release_unused_external`](Self::release_unused_external) once nothing
+    /// holds it.
     external: ExternalPool,
     pools: DynamicMemory,
     storage: Storage,
@@ -564,7 +566,9 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
     ///
     /// The handle resolves like a reserved one, but its storage stays the
     /// owner's: it never serves a reservation and never moves, and once
-    /// nothing holds it, an explicit cleanup hands it back to the storage.
+    /// nothing holds it, an explicit cleanup or
+    /// [`release_unused_external`](Self::release_unused_external) hands it
+    /// back to the storage.
     ///
     /// # Errors
     ///
@@ -576,6 +580,22 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
     ) -> Result<ManagedMemoryHandle, IoError> {
         let storage = self.storage.register_external(resource)?;
         Ok(self.external.register(storage))
+    }
+
+    /// Hand every [registered](Self::register_external) storage that nothing
+    /// holds back to the storage, and leave every other pool as it is.
+    ///
+    /// What an explicit [cleanup](Self::cleanup) does to external storage,
+    /// without emptying the pools the memory reserves from, so the next
+    /// reservations find the pages they used before.
+    pub fn release_unused_external(&mut self, failures: &mut ErrorGraph) {
+        self.external.cleanup(
+            &mut self.storage,
+            self.alloc_reserve_count,
+            Cleanup::Explicit,
+            failures,
+        );
+        self.storage.flush();
     }
 
     /// Fetch the storage used by the memory manager.
@@ -724,7 +744,10 @@ mod tests {
     use super::*;
     #[cfg(not(exclusive_memory_only))]
     use crate::memory_management::MemoryPoolKind;
-    use crate::{memory_management::MemoryManagement, storage::BytesStorage};
+    use crate::{
+        memory_management::MemoryManagement,
+        storage::{BytesStorage, StorageId, StorageUtilization},
+    };
 
     const MIB: u64 = 1024 * 1024;
     const DUMMY_MEM_PROPS: MemoryDeviceProperties = MemoryDeviceProperties::new(128 * MIB, 32);
@@ -905,6 +928,118 @@ mod tests {
             memory_management.memory_report().usage().bytes_reserved < reserved,
             "the two freed pages must have gone back"
         );
+    }
+
+    /// A storage that hands out ids instead of memory and records which ids go back. Its
+    /// resource is a size, which is also what it adopts from outside.
+    #[derive(Default)]
+    struct Ledger {
+        allocated: Vec<(StorageId, u64)>,
+        returned: Vec<StorageId>,
+    }
+
+    impl ComputeStorage for Ledger {
+        type Resource = u64;
+
+        fn alignment(&self) -> usize {
+            32
+        }
+
+        fn get(&mut self, handle: &StorageHandle) -> Result<Self::Resource, IoError> {
+            Ok(handle.size())
+        }
+
+        fn alloc(&mut self, size: u64) -> Result<StorageHandle, IoError> {
+            let id = StorageId::new();
+            self.allocated.push((id, size));
+            Ok(StorageHandle::new(
+                id,
+                StorageUtilization { offset: 0, size },
+            ))
+        }
+
+        fn register_external(&mut self, size: u64) -> Result<StorageHandle, IoError> {
+            Ok(StorageHandle::new(
+                StorageId::new(),
+                StorageUtilization { offset: 0, size },
+            ))
+        }
+
+        fn dealloc(&mut self, id: StorageId) {
+            self.allocated.retain(|(allocated, _)| *allocated != id);
+            self.returned.push(id);
+        }
+
+        fn flush(&mut self) {}
+
+        fn bytes_allocated(&self) -> u64 {
+            self.allocated.iter().map(|(_, size)| size).sum()
+        }
+    }
+
+    /// The bytes every pool but the external one reserves.
+    fn managed_bytes_reserved(memory: &MemoryManagement<Ledger>) -> u64 {
+        let report = memory.memory_report();
+        report
+            .dynamic
+            .iter()
+            .chain([&report.persistent, &report.dedicated])
+            .map(|pool| pool.usage.bytes_reserved)
+            .sum()
+    }
+
+    /// Releasing external storage hands back the registrations nothing holds, keeps the ones a
+    /// handle or a binding holds, and leaves the managed pools alone: even a free page, which an
+    /// explicit cleanup would hand back, stays.
+    #[test_log::test]
+    fn releasing_unused_external_storage_keeps_the_managed_pages() {
+        let mut memory = MemoryManagement::from_configuration(
+            Ledger::default(),
+            &DUMMY_MEM_PROPS,
+            MemoryConfiguration::ExclusivePages,
+            Arc::new(ServerLogger::default()),
+            options(),
+        );
+        let mut failures = ErrorGraph::default();
+        let live = memory
+            .reserve(1024, PageUpdate::Allow, &mut failures)
+            .unwrap();
+        let one_page = managed_bytes_reserved(&memory);
+        let freed = memory
+            .reserve(1024, PageUpdate::Allow, &mut failures)
+            .unwrap();
+        drop(freed);
+
+        let unused = memory.register_external(64).unwrap();
+        let unused_id = memory.get_storage(unused.clone().binding()).unwrap().id;
+        let held = memory.register_external(128).unwrap();
+        let bound = memory.register_external(256).unwrap().binding();
+        drop(unused);
+        let reserved = managed_bytes_reserved(&memory);
+        assert!(reserved > one_page, "the freed allocation keeps a page");
+
+        memory.release_unused_external(&mut failures);
+
+        assert_eq!(
+            memory.storage().returned,
+            [unused_id],
+            "only the registration nothing holds went back"
+        );
+        assert_eq!(managed_bytes_reserved(&memory), reserved);
+        assert!(memory.get_cursor(live.clone().binding()).is_ok());
+        let external = memory.memory_report().external;
+        assert_eq!(external.pages, 2);
+        assert_eq!(external.usage.bytes_reserved, 128 + 256);
+        assert!(memory.get_storage(held.clone().binding()).is_ok());
+        assert!(memory.get_storage(bound.clone()).is_ok());
+
+        // An explicit cleanup releases external storage too, and also the free page.
+        drop((held, bound));
+        memory.cleanup(Cleanup::Explicit, &mut failures);
+        assert_eq!(memory.storage().returned.len(), 4);
+        assert_eq!(managed_bytes_reserved(&memory), one_page);
+        assert_eq!(memory.memory_report().external.pages, 0);
+        assert!(memory.get_cursor(live.binding()).is_ok());
     }
 
     /// Persistent windows nest: a module load arms one window around the whole

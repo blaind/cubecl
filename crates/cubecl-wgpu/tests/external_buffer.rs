@@ -4,11 +4,13 @@
 //! device and queue over, so the memory each one reports is its own.
 #![cfg(not(target_family = "wasm"))]
 
+use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock};
 
 use cubecl_common::bytes::Bytes;
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
+use cubecl_core::server::Handle;
 use cubecl_environment::future::block_on;
 use cubecl_server::client::Client;
 use cubecl_server::memory_management::{MemoryPoolReport, MemoryScope};
@@ -25,6 +27,8 @@ const LEN: usize = 64;
 const VIEW: u64 = (LEN * size_of::<f32>()) as u64;
 /// A multiple of every storage offset alignment WebGPU allows.
 const OFFSET: u64 = 256;
+/// An allocation large enough for a page of its own.
+const PAGE: usize = 16 << 20;
 /// What an external buffer needs: kernels bind it, reads copy out of it, writes copy into it.
 const USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_SRC)
@@ -97,6 +101,105 @@ fn external_pool(client: &Client) -> MemoryPoolReport {
     let report = client.memory_report(MemoryScope::Device);
     assert_eq!(report.streams.len(), 1, "one stream registered and used");
     report.streams[0].pools.external.clone()
+}
+
+/// The bytes the runtime reserves for its own allocations: every pool but the external one.
+fn runtime_bytes_reserved(client: &Client) -> u64 {
+    let report = client.memory_report(MemoryScope::Device);
+    report
+        .streams
+        .iter()
+        .flat_map(|stream| {
+            let pools = &stream.pools;
+            pools
+                .dynamic
+                .iter()
+                .chain([&pools.persistent, &pools.dedicated])
+        })
+        .map(|pool| pool.usage.bytes_reserved)
+        .sum()
+}
+
+/// The values the tests start from, and what one launch of `double` makes of them.
+fn values() -> (Vec<f32>, Vec<f32>) {
+    let values: Vec<f32> = (0..LEN).map(|i| i as f32).collect();
+    let doubled = values.iter().map(|value| value * 2.0).collect();
+    (values, doubled)
+}
+
+/// Doubles the `LEN` values `handle` holds, in place.
+fn double_in_place(client: &Client, handle: &Handle) {
+    double::launch(
+        client,
+        CubeCount::new_single(),
+        CubeDim::new_1d(LEN as u32),
+        unsafe { BufferArg::from_raw_parts(handle.clone(), LEN) },
+    );
+}
+
+/// A view of `VIEW` bytes that its owner filled, ready to register with a client.
+///
+/// On WGSL the view is a buffer of its own, made through wgpu. SPIR-V kernels reach buffers by
+/// device address, which no buffer wgpu makes carries, so there the view is a slice of a page
+/// another runtime allocated, registered with that page's address. The page stays allocated
+/// while the view lives.
+struct OwnedView {
+    buffer: wgpu::Buffer,
+    offset: u64,
+    address: Option<NonZeroU64>,
+    _page: Option<Handle>,
+}
+
+impl OwnedView {
+    fn new(setup: &WgpuSetup, client: &Client, values: &[f32]) -> Self {
+        if client.name() != "wgpu<spirv>" {
+            let buffer = buffer(setup, VIEW, USAGE);
+            setup.queue.write_buffer(&buffer, 0, f32::as_bytes(values));
+            setup.queue.submit([]);
+            return Self {
+                buffer,
+                offset: 0,
+                address: None,
+                _page: None,
+            };
+        }
+        let (_, device) = runtime();
+        let owner = <WgpuRuntime>::client(&device);
+        let page = owner.create_from_slice(f32::as_bytes(values));
+        block_on(owner.sync()).expect("the owner's write lands");
+        let resource = owner
+            .get_resource::<Server>(page.clone())
+            .expect("the owner's page resolves");
+        let view = resource.resource();
+        assert!(
+            view.address.is_some(),
+            "a SPIR-V runtime's page carries its device address"
+        );
+        Self {
+            buffer: view.buffer.clone(),
+            offset: view.offset,
+            address: view.address,
+            _page: Some(page),
+        }
+    }
+
+    /// The view as a resource to register, with `lease` as the owner's claim.
+    fn resource(&self, lease: Arc<Lease>) -> WgpuResource {
+        let mut resource = WgpuResource::from_external_buffer_with_retention(
+            self.buffer.clone(),
+            self.offset,
+            VIEW,
+            lease,
+        );
+        resource.address = self.address;
+        resource
+    }
+
+    /// The view's values, read by the owner through wgpu.
+    fn read(&self, setup: &WgpuSetup) -> Vec<f32> {
+        let start = self.offset as usize / size_of::<f32>();
+        owner_read(setup, &self.buffer)[start..start + LEN].to_vec()
+    }
 }
 
 /// Whether kernels here address buffers by device address, which no buffer wgpu allocates
@@ -264,6 +367,158 @@ fn a_released_buffer_goes_back_with_its_retention() {
 
     // The buffer is still the owner's to use.
     assert_eq!(owner_read(setup, &buffer), vec![0.0; LEN]);
+}
+
+/// Releasing unused external storage runs the work queued on a registration and hands back the
+/// registrations nothing holds once that work reached the queue, keeps the ones a handle holds,
+/// and leaves the runtime's own memory where it was, while a memory cleanup empties it.
+#[test]
+fn releasing_unused_registrations_leaves_the_pools_alone() {
+    let (setup, device) = runtime();
+    let client = <WgpuRuntime>::client(&device);
+    let (values, doubled) = values();
+    let released = OwnedView::new(setup, &client, &values);
+    let kept = OwnedView::new(setup, &client, &values);
+    let released_lease = Arc::new(Lease);
+    let released_claim = Arc::downgrade(&released_lease);
+    let kept_lease = Arc::new(Lease);
+    let kept_claim = Arc::downgrade(&kept_lease);
+
+    // The runtime's own memory: an allocation it keeps, which a launch also warms the kernel and
+    // its metadata up on, and a page it no longer uses, which only an explicit cleanup hands back.
+    let own = client.create_from_slice(f32::as_bytes(&values));
+    double_in_place(&client, &own);
+    let freed = client.empty(PAGE);
+    block_on(client.sync()).expect("the warm-up lands");
+    drop(freed);
+
+    let handle = client
+        .register_external::<Server>(released.resource(released_lease))
+        .expect("a valid view registers");
+    let kept_handle = client
+        .register_external::<Server>(kept.resource(kept_lease))
+        .expect("a valid view registers");
+    let reserved = runtime_bytes_reserved(&client);
+    // Both launches stay queued until a call runs the stream: the queued one holds the
+    // registration whose handle is gone.
+    double_in_place(&client, &handle);
+    double_in_place(&client, &kept_handle);
+    drop(handle);
+
+    client
+        .release_unused_external()
+        .expect("nothing records a graph");
+    assert!(
+        released_claim.upgrade().is_none(),
+        "nothing held the registration"
+    );
+    assert!(
+        kept_claim.upgrade().is_some(),
+        "a handle holds the registration"
+    );
+    assert_eq!(
+        released.read(setup),
+        doubled,
+        "the launch reached the queue before the buffer went back"
+    );
+    assert_eq!(
+        runtime_bytes_reserved(&client),
+        reserved,
+        "the runtime's pages stay"
+    );
+    let pool = external_pool(&client);
+    assert_eq!(pool.pages, 1);
+    assert_eq!(pool.usage.bytes_reserved, VIEW);
+
+    let read = client
+        .read_one(kept_handle.clone())
+        .expect("the kernel wrote it");
+    assert_eq!(f32::from_bytes(&read), doubled.as_slice());
+    let read = client.read_one(own).expect("the runtime kept its own data");
+    assert_eq!(f32::from_bytes(&read), doubled.as_slice());
+
+    drop(kept_handle);
+    client
+        .release_unused_external()
+        .expect("nothing records a graph");
+    assert!(
+        kept_claim.upgrade().is_none(),
+        "released once its handle went"
+    );
+    assert_eq!(external_pool(&client).pages, 0);
+    assert_eq!(kept.read(setup), doubled, "the owner's data, in place");
+
+    client.memory_cleanup().unwrap();
+    assert!(
+        runtime_bytes_reserved(&client) < reserved,
+        "a memory cleanup hands the unused page back"
+    );
+}
+
+/// A graph holds the registrations it recorded. A release while it records is refused and hands
+/// back nothing, and once sealed, the graph keeps its registration until it is dropped.
+#[test]
+fn a_graph_keeps_its_registration_until_dropped() {
+    let (setup, device) = runtime();
+    let client = <WgpuRuntime>::client(&device);
+    let (values, doubled) = values();
+    let quadrupled: Vec<f32> = doubled.iter().map(|value| value * 2.0).collect();
+    let recorded = OwnedView::new(setup, &client, &values);
+    let unused = OwnedView::new(setup, &client, &values);
+    let recorded_lease = Arc::new(Lease);
+    let recorded_claim = Arc::downgrade(&recorded_lease);
+    let unused_lease = Arc::new(Lease);
+    let unused_claim = Arc::downgrade(&unused_lease);
+
+    let handle = client
+        .register_external::<Server>(recorded.resource(recorded_lease))
+        .expect("a valid view registers");
+    drop(
+        client
+            .register_external::<Server>(unused.resource(unused_lease))
+            .expect("a valid view registers"),
+    );
+
+    client.graph_prepare().expect("the graph prepares");
+    double_in_place(&client, &handle);
+    let read = client
+        .read_one(handle.clone())
+        .expect("the warm-up run lands");
+    assert_eq!(f32::from_bytes(&read), doubled.as_slice());
+    client.start_capture().expect("the capture starts");
+    double_in_place(&client, &handle);
+    let refused = client.release_unused_external();
+    let graph = client.stop_capture().expect("the recording seals");
+    let reason = refused.expect_err("refused while recording").to_string();
+    assert!(reason.contains("recording a graph"), "{reason}");
+    assert!(
+        unused_claim.upgrade().is_some(),
+        "a refused release hands nothing back"
+    );
+
+    unsafe { graph.replay() }.expect("the replay enqueues");
+    let read = client.read_one(handle.clone()).expect("the replay lands");
+    assert_eq!(f32::from_bytes(&read), quadrupled.as_slice());
+
+    drop(handle);
+    client
+        .release_unused_external()
+        .expect("nothing records a graph");
+    assert!(unused_claim.upgrade().is_none(), "nothing held it");
+    assert!(
+        recorded_claim.upgrade().is_some(),
+        "the graph holds its registration"
+    );
+
+    drop(graph);
+    client
+        .release_unused_external()
+        .expect("nothing records a graph");
+    assert!(
+        recorded_claim.upgrade().is_none(),
+        "released once the graph went"
+    );
+    assert_eq!(recorded.read(setup), quadrupled);
 }
 
 /// The owner's data is not the runtime's to overwrite: no handle of a registration, even one held

@@ -808,6 +808,29 @@ pub trait Server:
     /// device, and a wait on a stream that records aborts its capture.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError>;
 
+    /// Hand back every resource [registered](ServerStorage::register_external) from outside
+    /// that nothing holds any more, on every stream of the device, and leave the rest of the
+    /// memory as it is. `stream_id` is the caller's stream.
+    ///
+    /// # Guarantees
+    ///
+    /// - Work already queued on a resource this hands back, on any stream, is submitted before
+    ///   the resource goes back, so the owner's later submissions to the same queue run after it.
+    /// - A registration that a handle, a binding or a graph still holds stays registered.
+    /// - Nothing else is released: the pools, the caches and the other stream state keep what
+    ///   they hold, unlike [`memory_cleanup`](Self::memory_cleanup).
+    ///
+    /// Nothing to release by default: a server that registers no external storage holds none.
+    ///
+    /// # Errors
+    ///
+    /// Refused while a stream records a graph, before anything is released: a recording holds
+    /// the resources it records until it seals.
+    fn release_unused_external(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let _ = stream_id;
+        Ok(())
+    }
+
     /// Enable collecting timestamps.
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError>;
 
@@ -860,8 +883,9 @@ pub trait ServerStorage: Server {
     /// The handle is used like any other: bound to kernels, read, written and sliced. Only
     /// the storage stays its owner's: the server holds the resource until the handle and
     /// every binding derived from it are dropped and a [memory cleanup](Server::memory_cleanup)
-    /// hands it back, never reuses it for another allocation, and no handle of it is
-    /// [mutable in place](Handle::can_mut). Unsupported by default.
+    /// or [release](Server::release_unused_external) hands it back, never reuses it for
+    /// another allocation, and no handle of it is [mutable in place](Handle::can_mut).
+    /// Unsupported by default.
     fn register_external(
         &mut self,
         resource: <Self::Storage as ComputeStorage>::Resource,

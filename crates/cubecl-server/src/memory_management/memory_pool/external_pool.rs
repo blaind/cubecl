@@ -16,7 +16,9 @@ use cubecl_environment::backtrace::BackTrace;
 /// slice, and once nothing holds a slice an explicit cleanup hands its
 /// storage back, which forgets the resource and leaves the memory to its
 /// owner. A periodic cleanup leaves it alone, so the owner gets it back at a
-/// point the caller chose.
+/// point the caller chose: a full explicit cleanup of the memory, or
+/// [`MemoryManagement::release_unused_external`](crate::memory_management::MemoryManagement::release_unused_external),
+/// which runs this pool's explicit cleanup alone.
 pub struct ExternalPool {
     /// Each registered slice, indexed by [`MemoryLocation::slice`]. Released
     /// entries are tombstoned rather than removed, so a live handle's

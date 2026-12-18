@@ -494,7 +494,8 @@ impl Client {
     ///
     /// The resource must live on this client's device. The handle is used like any other;
     /// the runtime holds the resource until the handle and every binding derived from it are
-    /// dropped and a [memory cleanup](Self::memory_cleanup) hands it back to its owner. But no
+    /// dropped and a [memory cleanup](Self::memory_cleanup) or
+    /// [`release_unused_external`](Self::release_unused_external) hands it back to its owner. But no
     /// handle of it, not even one held alone, is [mutable in place](Handle::can_mut), so an
     /// operation never puts its output over the owner's data, while a [write](Self::write) or a
     /// launch aimed at the handle writes the owner's memory.
@@ -1598,6 +1599,32 @@ impl Client {
                     .into_iter()
                     .try_for_each(|id| server.memory_cleanup(id))
             })
+            .unwrap_or_resume()
+    }
+
+    /// Hand back every resource [registered](Self::register_external) from outside that nothing
+    /// holds any more, on every stream, and leave the rest of the memory where it is.
+    ///
+    /// A [memory cleanup](Self::memory_cleanup) hands these back too, but it also empties every
+    /// pool, so the work that follows allocates its memory again. This releases external storage
+    /// alone, cheaply enough for a caller that registers buffers every frame to release them
+    /// every frame.
+    ///
+    /// # Guarantees
+    ///
+    /// - Work already queued on a resource this hands back, on any stream, is submitted before
+    ///   the resource goes back, so the owner's later submissions to the same queue run after it.
+    /// - A registration that a handle, a binding or a graph still holds stays registered, for a
+    ///   later call to release.
+    ///
+    /// # Errors
+    ///
+    /// Refused while a stream records a graph, before anything is released: a recording holds
+    /// the resources it records until it seals.
+    pub fn release_unused_external(&self) -> Result<(), ServerError> {
+        let stream_id = self.stream_id();
+        self.device
+            .submit_blocking(move |server| server.release_unused_external(stream_id))
             .unwrap_or_resume()
     }
 
