@@ -20,7 +20,7 @@ use super::{
     AutotuneError, input_generator::InputGenerator, key_generator::KeyGenerator,
     tune_inputs::TuneInputs,
 };
-use super::{Tunable, TunePlan};
+use super::{Tunable, TunePlan, hint};
 
 /// A type-erased delegate for a tunable function.
 ///
@@ -173,9 +173,10 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
     /// Every tunable, the most promising one for `key` first.
     ///
     /// The groups state which tunables are worth a try for a key and how much, so that comes
-    /// first. What is left is the order of the set, and it is read from its end: a set begins with
-    /// what works for every input, which is the fallback, and goes on to what is made for some
-    /// inputs and declines the others. So the last one that accepts is the most special one.
+    /// first, and then what the program [knows](super::set_guess_hint). What is left is the order
+    /// of the set, and it is read from its end: a set begins with what works for every input,
+    /// which is the fallback, and goes on to what is made for some inputs and declines the others.
+    /// So the last one that accepts is the most special one.
     fn guess_order(&self, key: &K) -> Vec<usize> {
         let mut plan = self.plan(key);
         let batches = core::iter::from_fn(|| {
@@ -185,7 +186,10 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
         let mut order: Vec<usize> = batches
             .flat_map(|mut entries| {
                 // Without a group a tunable states nothing, so it trails its batch.
-                entries.sort_by_key(|entry| Reverse((entry.priority, entry.index)));
+                entries.sort_by_cached_key(|entry| {
+                    let rating = hint::rating(key, &self.tunables[entry.index].function.name);
+                    Reverse((entry.priority, rating, entry.index))
+                });
                 entries.into_iter().map(|entry| entry.index)
             })
             .collect();
@@ -266,6 +270,7 @@ impl AutotuneKey for String {}
 mod tests {
     use super::*;
     use crate::tune::{OrderedSettings, TuneGroup};
+    use core::any::Any;
 
     fn order(tunables: Vec<Tunable<String, (), ()>>) -> Vec<usize> {
         let set =
@@ -300,6 +305,26 @@ mod tests {
             tunable().group(&likely, |_| -1),
         ];
         assert_eq!(order(tunables), [2, 1, 0, 3, 4, 5]);
+    }
+
+    /// A program that knows more decides within a batch, and never against the groups.
+    #[test]
+    fn a_hint_decides_between_equals() {
+        fn hint(key: &dyn Any, tunable: &str) -> Option<i32> {
+            let key = key.downcast_ref::<String>()?;
+            (key == "known" && tunable == "good").then_some(1)
+        }
+        crate::tune::set_guess_hint(hint);
+        let group = TuneGroup::new("group", |_: &String| 1);
+        let named = |name| Tunable::<String, (), ()>::new(name, |()| Ok::<(), String>(()));
+        let set =
+            TunableSet::<String, (), ()>::new(|_: &()| String::new(), |_: &String, _: &()| ())
+                .with(named("good"))
+                .with(named("good").group(&group, |_| 1))
+                .with(named("good").group(&group, |_| 2))
+                .with(named("other").group(&group, |_| 2));
+        assert_eq!(set.guess_order(&"known".into()), [2, 3, 0, 1]);
+        assert_eq!(set.guess_order(&"unknown".into()), [3, 2, 0, 1]);
     }
 
     /// The members of an ordered group are all in one batch, and the best one is not the last.

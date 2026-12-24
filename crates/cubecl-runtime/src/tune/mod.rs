@@ -29,6 +29,7 @@
 mod base;
 mod bounds_generator;
 mod eviction;
+mod hint;
 mod input_generator;
 mod key_generator;
 mod local;
@@ -53,6 +54,7 @@ mod util;
 pub use base::*;
 pub use bounds_generator::*;
 pub use eviction::*;
+pub use hint::*;
 pub use input_generator::*;
 pub use key_generator::*;
 pub use local::*;
