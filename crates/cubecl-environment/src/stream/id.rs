@@ -43,7 +43,26 @@ pub(crate) fn set_override(value: Option<u64>) -> Option<u64> {
     OVERRIDE.with(|cell| cell.replace(value))
 }
 
+/// Set in the value of a stream that takes kernels as they are, without tuning.
+const UNTUNED: u64 = 1 << 63;
+
 impl StreamId {
+    /// The stream beside this one whose work never starts an autotune.
+    ///
+    /// An operation on it uses a result that another stream has tuned, or else the most promising
+    /// candidate that works. This suits work that has to start at once, such as inference in a frame loop.
+    #[must_use]
+    pub const fn untuned(self) -> Self {
+        Self {
+            value: self.value | UNTUNED,
+        }
+    }
+
+    /// Whether this stream takes kernels without tuning.
+    pub const fn is_untuned(self) -> bool {
+        self.value & UNTUNED != 0
+    }
+
     /// Executes `f` on this stream, restoring the previous stream afterward.
     ///
     /// The previous state is saved before the call and restored on return —

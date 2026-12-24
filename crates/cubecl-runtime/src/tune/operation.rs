@@ -127,6 +127,26 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
         &self.tunables[fastest_index].function
     }
 
+    /// Run the most promising tunable that accepts these inputs, without a measurement.
+    ///
+    /// The groups state for each key which tunables are worth a try, so their plan is the best
+    /// guess there is. The others follow in order, because the first one always works.
+    pub(crate) fn best_guess<'a>(&self, key: &K, inputs: F::At<'a>) -> Output
+    where
+        F::At<'a>: Clone,
+    {
+        let mut plan = self.plan(key);
+        let planned = core::iter::from_fn(|| {
+            let batch = plan.next();
+            (!batch.is_empty()).then(|| batch.indices())
+        });
+        planned
+            .flatten()
+            .chain(0..self.len())
+            .find_map(|index| self.fastest(index).execute(inputs.clone()).ok())
+            .expect("All autotune operations failed, no viable operation found.")
+    }
+
     /// What the tunable at `index` is [identified](Tunable::identified) by. The index is one
     /// the tuner stored for this set, so it panics out of range as [`fastest`](Self::fastest)
     /// does.
