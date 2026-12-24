@@ -356,6 +356,40 @@ fn autotune_basic_multiplication_execution() {
     assert_eq!(obtained_resource, Vec::from([0, 4, 8]));
 }
 
+/// Work on an untuned stream starts no round: it takes a guess, here the first tunable. A pick that
+/// another stream has settled still serves it.
+#[test_log::test]
+#[cfg(feature = "std")]
+#[serial_test::serial]
+fn an_untuned_stream_starts_no_round_and_uses_a_settled_pick() {
+    static TUNER: LocalTuner<String, String> =
+        local_tuner!("an_untuned_stream_starts_no_round_and_uses_a_settled_pick");
+    #[cfg(persistence)]
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(persistence)]
+    rooted_at(root.path());
+
+    let client = test_client(&DummyDevice);
+    let id = "test".to_string();
+    let untuned = StreamId::current().untuned();
+    assert!(untuned.is_untuned() && !StreamId::current().is_untuned());
+
+    // The first multiplication is wrong, so the result tells which one ran.
+    let set = TUNER.init(&id, || {
+        dummy::multiplication_set(test_client(&DummyDevice), addition_shapes())
+    });
+    let multiply = |stream: StreamId| {
+        let (handles, _) = addition_inputs(&client, &set);
+        let out = handles[2].clone();
+        stream.executes(|| TUNER.execute(&id, &client, set.clone(), handles));
+        client.read_one(out).unwrap().to_vec()
+    };
+    assert_eq!(multiply(untuned), [0, 1, 2]);
+    assert_eq!(multiply(untuned), [0, 1, 2]);
+    assert_eq!(multiply(StreamId::current()), [0, 4, 8]);
+    assert_eq!(multiply(untuned), [0, 4, 8]);
+}
+
 /// A key no round has settled has no fastest identity, on a tuner that has settled another.
 #[test_log::test]
 #[cfg(feature = "std")]

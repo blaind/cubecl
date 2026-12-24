@@ -10,6 +10,7 @@ use core::{
     hash::Hash,
 };
 use cubecl_environment::collections::HashMap;
+use cubecl_environment::stream::StreamId;
 use cubecl_environment::sync::{Mutex, RwLock};
 
 /// The tunable sets a [`LocalTuner`] has built, keyed by device as well as by
@@ -205,6 +206,11 @@ where
                 .fastest(fastest_index)
                 .execute(inputs)
                 .expect("Should run when selected by autotune.");
+        }
+
+        // The fast path missed, so this would tune.
+        if StreamId::current().is_untuned() {
+            return operations.best_guess(&key, inputs);
         }
 
         let fastest = tuner.check_tune::<I, Out, Id>(
