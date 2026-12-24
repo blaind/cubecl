@@ -16,13 +16,18 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cubecl_core as cubecl;
-use cubecl_core::prelude::*;
+use cubecl_core::{
+    ir::{ElemType, FloatKind},
+    prelude::*,
+};
 use cubecl_environment::future::block_on;
 use cubecl_server::{
     client::Client,
     runtime::Runtime,
     server::{Handle, ServerError},
+    throughput::{ThroughputBenchmarker, ThroughputError, ThroughputKey, ThroughputMode},
 };
+use cubecl_std::throughput::{LaunchConfig, compute_direct, launch_overhead};
 use cubecl_wgpu::{
     AutoCompiler, RuntimeOptions, WgpuRuntime, WgpuServer, WgpuSetup, init_device, wgpu,
 };
@@ -384,4 +389,33 @@ fn a_run_that_left_no_memory_for_arguments_has_right_results() {
     small.compute(16);
     small.compute(20 << 20);
     assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
+}
+
+/// A tune measures the device first. A launch that did nothing is over at once, and would pass for
+/// a very fast device.
+#[test]
+fn a_full_device_is_not_measured() {
+    let small = small_device!(with_limit);
+    let taken = small.fill();
+    let dtype = ElemType::Float(FloatKind::F32);
+    let key = ThroughputKey {
+        mode: ThroughputMode::Launch,
+    };
+    let config = LaunchConfig {
+        cube_count: 1,
+        plane_size: 1,
+        cube_dim: CubeDim::new_1d(64),
+        vector_size: 1,
+    };
+    // Not through the cache, which may know this card.
+    let compute = || compute_direct::build_kernel(&small.client, dtype, config);
+    let launch = || launch_overhead::build_kernel(&small.client, key, config);
+    assert_eq!(compute().err(), Some(ThroughputError::Allocation));
+    assert_eq!(launch().err(), Some(ThroughputError::Allocation));
+
+    drop(taken);
+    for probe in [compute().unwrap(), launch().unwrap()] {
+        let rate = ThroughputBenchmarker::sample(probe).ops_per_s();
+        assert!(rate.is_finite() && rate > 0.0, "{rate}");
+    }
 }

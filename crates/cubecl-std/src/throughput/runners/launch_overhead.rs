@@ -1,16 +1,17 @@
 use cubecl::prelude::*;
 use cubecl_core as cubecl;
 
+use crate::throughput::memory_probe;
+
 pub fn build_kernel(
     client: &cubecl_runtime::client::Client,
     _key: cubecl_runtime::throughput::ThroughputKey,
     _config: super::super::LaunchConfig,
-) -> cubecl_runtime::throughput::KernelConfig {
+) -> Result<cubecl_runtime::throughput::KernelConfig, cubecl_runtime::throughput::ThroughputError> {
     let client = client.clone();
+    let [input, output] = memory_probe::reserve(&client, [core::mem::size_of::<i32>(); 2])?;
+    let (verifier, written) = (client.clone(), output.clone());
     let sample = alloc::boxed::Box::new(move |iterations: usize| {
-        let input = client.empty(core::mem::size_of::<i32>());
-        let output = client.empty(core::mem::size_of::<i32>());
-
         // Opened before the window and read only if the device times nothing:
         // the fallback has to span the same launches, so it starts with them.
         let start = cubecl_common::profile::Instant::now();
@@ -66,12 +67,13 @@ pub fn build_kernel(
             start.elapsed()
         })
     });
+    memory_probe::verify(&verifier, &sample, &written)?;
 
-    cubecl_runtime::throughput::KernelConfig {
+    Ok(cubecl_runtime::throughput::KernelConfig {
         sample,
         ops_count: 1,
         min_iterations: 1,
-    }
+    })
 }
 
 #[cube(launch_unchecked)]
