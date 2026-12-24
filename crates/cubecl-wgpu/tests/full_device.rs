@@ -158,6 +158,43 @@ impl SmallDevice {
         );
     }
 
+    /// Many launches after each other, as in a run of a model, with results of `RESULT` bytes that
+    /// are all kept. Reads nothing.
+    fn run(&self, input: &Handle) -> Vec<Handle> {
+        let launch = |step| {
+            let output = self.client.empty(RESULT);
+            self.launch_add(input, &output, step);
+            output
+        };
+        (0..100).map(launch).collect()
+    }
+
+    /// How many results of a run with an `input` of ones are right. The others have to fail.
+    fn fitted(&self, results: &[Handle]) -> usize {
+        let is_right = |(step, result): (u32, &Handle)| match self.client.read_one(result.clone()) {
+            Ok(bytes) => {
+                assert!(u32::from_bytes(&bytes).iter().all(|&it| it == step + 1));
+                true
+            }
+            Err(err) => {
+                assert!(err.to_string().contains("out of device memory"), "{err}");
+                assert!(!err.is_device_poisoned(), "{err}");
+                false
+            }
+        };
+        (0..).zip(results).filter(|&it| is_right(it)).count()
+    }
+
+    /// Compute with two buffers of `bytes`.
+    fn compute(&self, bytes: usize) {
+        let input = self.filled(bytes / 4, 7);
+        let output = self.client.empty(bytes);
+        self.launch_add(&input, &output, 1);
+        let [read, awaited, ..] = self.take(&output);
+        assert_eq!(read.unwrap(), vec![8; bytes / 4]);
+        assert_eq!(awaited.unwrap(), vec![8; bytes / 4]);
+    }
+
     fn plus_one(&self, input: &Handle) -> Handle {
         let output = self.client.empty(RESULT);
         self.launch_add(input, &output, 1);
@@ -256,19 +293,73 @@ fn a_runtime_takes_no_more_than_its_limit() {
 
 /// Every launch needs a little memory for its arguments as well.
 #[test]
-fn nothing_passes_for_a_result_after_a_lost_launch() {
+fn a_full_device_still_has_room_for_the_arguments_of_a_launch() {
     let small = small_device!(with_limit);
     let input = small.filled(1024, 0);
     let output = small.filled(1024, u32::MAX);
+    let other = small.filled(1024, u32::MAX);
     small.client.flush().unwrap();
     let _taken = small.fill();
 
-    // The first launch of all, so there is no page for arguments yet.
-    small.launch_add(&input, &output, 1);
-
-    for way_out in small.take(&output) {
-        let err = way_out.expect_err("this was never computed");
-        assert!(err.to_string().contains("a launch was lost"), "{err}");
+    // The first launches of all, so there is no page for arguments yet. Each has its own amount,
+    // so one that read the arguments of another would show.
+    let mut last = &input;
+    for amount in 1..=100 {
+        let next = if amount % 2 == 0 { &output } else { &other };
+        small.launch_add(last, next, amount);
+        last = next;
     }
+
+    let [read, awaited, resource, checked] = small.take(last);
+    assert_eq!(read.unwrap(), vec![5050; 1024]);
+    assert_eq!(awaited.unwrap(), vec![5050; 1024]);
+    assert!(resource.is_ok());
+    assert!(checked.is_ok());
+    assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
+}
+
+/// A recorded launch reads its arguments at every replay, so they need memory of their own.
+#[test]
+fn a_recording_without_memory_for_arguments_fails_alone() {
+    let small = small_device!(with_limit);
+    let input = small.filled(1024, 0);
+    let output = small.filled(1024, 1);
+    small.client.graph_prepare().unwrap();
+    small.launch_add(&input, &output, 1);
+    assert!(small.client.read_one(output.clone()).is_ok());
+    let _taken = small.fill();
+
+    small.client.start_capture().unwrap();
+    for amount in 0..100 {
+        small.launch_add(&input, &output, amount);
+    }
+    let err = small.client.stop_capture().err();
+    let err = err.expect("a launch is missing").to_string();
+    assert!(err.contains("out of device memory"), "{err}");
+    assert!(small.client.read_one(output.clone()).is_err());
+
+    small.launch_add(&input, &output, 5);
+    let [read, ..] = small.take(&output);
+    assert_eq!(read.unwrap(), vec![5; 1024]);
+}
+
+/// The results take all memory before the first launch leaves the queue, and that one needs some
+/// for its arguments.
+#[test]
+fn a_run_that_left_no_memory_for_arguments_has_right_results() {
+    let small = small_device!(with_limit);
+    let input = small.filled(WORDS, 1);
+    small.client.flush().unwrap();
+    let mut taken = small.fill();
+    let room = 8 * RESULT;
+    taken.drain(..room >> 20);
+
+    let run = |()| small.run(&input);
+    let kept = small.client.memory_dedicated_allocation((), run);
+    assert_eq!(small.fitted(&kept), 8);
+    drop((kept, taken));
+
+    small.compute(16);
+    small.compute(20 << 20);
     assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
 }

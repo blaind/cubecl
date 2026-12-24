@@ -46,6 +46,91 @@ pub(crate) fn main_memory(
     )
 }
 
+fn uniform_storage(
+    device: &wgpu::Device,
+    properties: &MemoryDeviceProperties,
+    use_vulkan_compiler: bool,
+) -> WgpuStorage {
+    // TODO: In the future this should not need STORAGE, if cube writes out all
+    // uniforms as having <uniform> usage.
+    WgpuStorage::new(
+        properties.alignment as usize,
+        device.clone(),
+        BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        use_vulkan_compiler,
+    )
+}
+
+/// Room for the uniforms of one launch, set aside for when the device has none.
+///
+/// A launch is queued before its uniforms are allocated. If that failed, it could only be
+/// skipped, and its outputs would pass for results. A run that fills the device with tensors
+/// gets there easily, so the room for one launch is allocated with the device.
+///
+/// Every stream has the same page. They all run on the server's thread, and a launch that used
+/// the page is submitted before the next one writes to it.
+#[derive(Debug, Clone)]
+pub(crate) struct SpareUniforms {
+    page: Option<WgpuResource>,
+    alignment: u64,
+    used: u64,
+}
+
+impl SpareUniforms {
+    /// Uniforms are shapes, strides and scalars, so this is far more than a launch needs.
+    const SIZE: u64 = 64 << 10;
+
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        properties: &MemoryDeviceProperties,
+        use_vulkan_compiler: bool,
+    ) -> Self {
+        // A browser reports a failed allocation too late to use the page.
+        let page = if cfg!(target_family = "wasm") {
+            None
+        } else {
+            let mut storage = uniform_storage(device, properties, use_vulkan_compiler);
+            let page = storage
+                .alloc(Self::SIZE)
+                .and_then(|handle| storage.get(&handle));
+            page.inspect_err(|err| log::warn!("[cubecl-wgpu] no spare page for uniforms: {err}"))
+                .ok()
+        };
+        Self {
+            page,
+            alignment: properties.alignment,
+            used: 0,
+        }
+    }
+
+    /// Room for `size` bytes beside what the launch took before, or `None` if there is none.
+    pub(crate) fn take(&mut self, size: u64) -> Option<WgpuResource> {
+        let page = self.page.as_ref()?;
+        let offset = self.used;
+        let end = offset
+            .checked_add(size)?
+            .checked_next_multiple_of(self.alignment)?;
+        if end > page.size {
+            return None;
+        }
+        self.used = end;
+        Some(WgpuResource {
+            offset,
+            size,
+            ..page.clone()
+        })
+    }
+
+    pub(crate) fn is_used(&self) -> bool {
+        self.used > 0
+    }
+
+    /// The launch that used the page was submitted.
+    pub(crate) fn release(&mut self) {
+        self.used = 0;
+    }
+}
+
 /// The memories a stream keeps for itself: staging buffers its reads map, and
 /// the uniform buffers its launches read their info from.
 ///
@@ -90,16 +175,8 @@ impl AuxiliaryMemory {
             MemoryManagementOptions::new(STAGING).mode(MemoryAllocationMode::Auto),
         );
 
-        // TODO: In the future this should not need STORAGE, if cube writes out all
-        // uniforms as having <uniform> usage.
         let uniforms = MemoryManagement::from_configuration(
-            WgpuStorage::new(
-                properties.alignment as usize,
-                device.clone(),
-                BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                use_vulkan_compiler,
-            )
-            .with_limit(limit),
+            uniform_storage(device, properties, use_vulkan_compiler).with_limit(limit),
             properties,
             MemoryConfiguration::ExclusivePages,
             logger,

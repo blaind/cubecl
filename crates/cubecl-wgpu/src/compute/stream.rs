@@ -1,6 +1,6 @@
 use super::{
     graph::{GraphRecording, ReplayDispatch, ReplayTask, WgpuGraph},
-    mem_manager::{self, AuxiliaryMemory},
+    mem_manager::{self, AuxiliaryMemory, SpareUniforms},
     poll::WgpuPoll,
     timings::{QueryProfiler, TimestampQuerySetBudget, TimestampSampling},
 };
@@ -86,6 +86,8 @@ pub struct WgpuStream {
     pub memory: MemoryManagement<WgpuStorage>,
     /// The memories the stream keeps for its own reads and launches.
     pub auxiliary: AuxiliaryMemory,
+    /// Where a launch puts its uniforms if the device has no memory for them.
+    spare: SpareUniforms,
     pub device: wgpu::Device,
     /// Whether the device is poisoned, shared with every other stream on the device.
     poison: PoisonWatch,
@@ -196,6 +198,7 @@ impl WgpuStream {
         use_vulkan_compiler: bool,
         captures: &DeviceCaptures,
         poison: PoisonWatch,
+        spare: SpareUniforms,
         pending_write_count: Arc<AtomicUsize>,
     ) -> Self {
         let timings = match timing_method {
@@ -235,6 +238,7 @@ impl WgpuStream {
         Self {
             memory,
             auxiliary,
+            spare,
             compute_pass: None,
             timings,
             encoder: {
@@ -386,6 +390,10 @@ impl WgpuStream {
                     .bindings
                     .append(&mut shared_inputs.bindings);
                 self.register_pipeline(pipeline, &resources, &custom_handles, addresses, &count);
+                if self.spare.is_used() {
+                    self.submit();
+                    self.spare.release();
+                }
             }
         }
     }
@@ -718,12 +726,16 @@ impl WgpuStream {
         })
     }
 
-    /// Skip a launch that found no memory for its arguments.
+    /// Skip a launch that found no memory for its arguments, not even in the spare page.
     ///
-    /// Its scope closed when it was queued, so its outputs cannot carry the failure any more. So
-    /// nothing may pass for a result from here on. A page of uniforms is small, and a device
-    /// without memory for one is about to be lost: wgpu gives it up when a queue write finds none.
+    /// A recording then does not seal, and what its launches write carries the failure. Otherwise
+    /// the scope of the launch closed when it was queued, so its outputs cannot carry it any more,
+    /// and nothing may pass for a result from here on.
     fn lose_launch(&mut self, err: IoError) {
+        if self.capturing.is_recording() {
+            self.capturing.fail(err.into());
+            return;
+        }
         log::error!("[cubecl-wgpu] a launch was lost, because it got no arguments: {err}");
         self.poison.poison(format!(
             "a launch was lost, because it got no arguments: {err}"
@@ -731,7 +743,10 @@ impl WgpuStream {
     }
 
     pub(crate) fn create_uniform(&mut self, data: &[u8]) -> Result<WgpuResource, IoError> {
-        let (handle, resource) = self.auxiliary.reserve_uniform(data.len() as u64)?;
+        let (handle, resource) = match self.auxiliary.reserve_uniform(data.len() as u64) {
+            Ok(reserved) => reserved,
+            Err(err) => return self.spare_uniform(data, err),
+        };
         // A uniform created inside a recording window (e.g. a Vulkan address
         // buffer) is referenced by the recorded task on every replay, so it is
         // pinned to the recording instead of released on the next flush.
@@ -758,9 +773,23 @@ impl WgpuStream {
         if let Some((_handle, resource)) = self.info_cache.get(&words) {
             return Ok(resource);
         }
-        let (handle, resource) = self.auxiliary.reserve_uniform(size as u64)?;
+        let (handle, resource) = match self.auxiliary.reserve_uniform(size as u64) {
+            Ok(reserved) => reserved,
+            Err(err) => return self.spare_uniform(bytemuck::cast_slice(&words), err),
+        };
         self.write_to_buffer(&resource, bytemuck::cast_slice(&words));
         self.info_cache.insert(words, (handle, resource.clone()));
+        Ok(resource)
+    }
+
+    /// Stage a uniform in the spare page, or return the `err` of the reservation before it.
+    fn spare_uniform(&mut self, data: &[u8], err: IoError) -> Result<WgpuResource, IoError> {
+        // A recorded launch reads its uniforms again at every replay, and the page changes.
+        if self.capturing.is_recording() {
+            return Err(err);
+        }
+        let resource = self.spare.take(data.len() as u64).ok_or(err)?;
+        self.write_to_buffer(&resource, data);
         Ok(resource)
     }
 

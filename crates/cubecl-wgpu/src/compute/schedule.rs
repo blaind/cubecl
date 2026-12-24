@@ -2,6 +2,7 @@ use crate::compute::device_poison::PoisonWatch;
 use crate::{
     CompilerInfo, ParamsTransfer, WgpuResource,
     compute::storage::MemoryLimit,
+    mem_manager::SpareUniforms,
     stream::WgpuStream,
     timings::{TimestampQuerySetBudget, TimestampSampling},
 };
@@ -101,6 +102,8 @@ pub struct WgpuStreamFactory {
     captures: DeviceCaptures,
     /// Whether the device is poisoned, shared by every stream the factory creates.
     poison: PoisonWatch,
+    /// The device's room for uniforms when it has no other, which every stream may use.
+    spare: SpareUniforms,
     /// The queue's writes waiting on a submit, shared by every stream the factory creates where
     /// buffers are mapped. Elsewhere each stream counts its own.
     pending_write_count: Option<Arc<AtomicUsize>>,
@@ -127,6 +130,7 @@ impl StreamFactory for WgpuStreamFactory {
             self.use_vulkan_compiler,
             &self.captures,
             self.poison.clone(),
+            self.spare.clone(),
             self.pending_write_count.clone().unwrap_or_default(),
         ))
     }
@@ -165,6 +169,8 @@ impl ScheduledWgpuBackend {
             && device.adapter_info().device_type == wgpu::DeviceType::IntegratedGpu)
             .then(Arc::default);
 
+        let spare = SpareUniforms::new(&device, &memory_properties, use_vulkan_compiler);
+
         Self {
             factory: WgpuStreamFactory {
                 device,
@@ -181,6 +187,7 @@ impl ScheduledWgpuBackend {
                 use_vulkan_compiler,
                 captures,
                 poison,
+                spare,
                 pending_write_count,
             },
         }
