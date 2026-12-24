@@ -253,6 +253,11 @@ impl WgpuStream {
         }
     }
 
+    /// Fail once the device is poisoned: nothing on it can be trusted any more.
+    pub(crate) fn ensure_trusted(&self) -> Result<(), ServerError> {
+        self.poison.check()
+    }
+
     /// Refuse `operation` while a capture is recording on this stream.
     ///
     /// A software graph records dispatches and nothing else, so everything a
@@ -353,6 +358,10 @@ impl WgpuStream {
                 // hardware backends do.
                 self.info_cache.mode(self.capturing.cache_mode());
 
+                let (resources, custom_handles, addresses) = match resources.into_resources(self) {
+                    Ok(resources) => resources,
+                    Err(err) => return self.lose_launch(err),
+                };
                 if self.capturing.is_recording() {
                     // Cross-stream input pins belong to the graph for its whole
                     // lifetime, not to the next submission.
@@ -360,7 +369,6 @@ impl WgpuStream {
                         .shared
                         .bindings
                         .append(&mut shared_inputs.bindings);
-                    let (resources, custom_handles, addresses) = resources.into_resources(self);
                     self.record_pipeline(pipeline, &resources, &custom_handles, addresses, &count);
                     return;
                 }
@@ -369,7 +377,6 @@ impl WgpuStream {
                 self.shared_bindings
                     .bindings
                     .append(&mut shared_inputs.bindings);
-                let (resources, custom_handles, addresses) = resources.into_resources(self);
                 self.register_pipeline(pipeline, &resources, &custom_handles, addresses, &count);
             }
         }
@@ -407,7 +414,11 @@ impl WgpuStream {
             // memory is 32 bytes aligned (see WgpuStorage).
             let align = wgpu::COPY_BUFFER_ALIGNMENT;
             let aligned_len = resource.size.div_ceil(align) * align;
-            let (staging, binding) = self.auxiliary.reserve_staging(aligned_len).unwrap();
+            // The buffer is fine, so without staging memory this read fails and not the buffer.
+            let (staging, binding) = match self.auxiliary.reserve_staging(aligned_len) {
+                Ok(reserved) => reserved,
+                Err(err) => return Box::pin(async move { Err(err.into()) }),
+            };
 
             self.tasks_count += 1;
             self.encoder.copy_buffer_to_buffer(
@@ -699,8 +710,20 @@ impl WgpuStream {
         })
     }
 
-    pub(crate) fn create_uniform(&mut self, data: &[u8]) -> WgpuResource {
-        let (handle, resource) = self.auxiliary.reserve_uniform(data.len() as u64);
+    /// Skip a launch that found no memory for its arguments.
+    ///
+    /// Its scope closed when it was queued, so its outputs cannot carry the failure any more. So
+    /// nothing may pass for a result from here on. A page of uniforms is small, and a device
+    /// without memory for one is about to be lost: wgpu gives it up when a queue write finds none.
+    fn lose_launch(&mut self, err: IoError) {
+        log::error!("[cubecl-wgpu] a launch was lost, because it got no arguments: {err}");
+        self.poison.poison(format!(
+            "a launch was lost, because it got no arguments: {err}"
+        ));
+    }
+
+    pub(crate) fn create_uniform(&mut self, data: &[u8]) -> Result<WgpuResource, IoError> {
+        let (handle, resource) = self.auxiliary.reserve_uniform(data.len() as u64)?;
         // A uniform created inside a recording window (e.g. a Vulkan address
         // buffer) is referenced by the recorded task on every replay, so it is
         // pinned to the recording instead of released on the next flush.
@@ -708,7 +731,7 @@ impl WgpuStream {
             self.recording.uniform_pins.push(handle);
         }
         self.write_to_buffer(&resource, data);
-        resource
+        Ok(resource)
     }
 
     /// Stage the metadata info `words` into a uniform, reusing a cached one
@@ -719,18 +742,18 @@ impl WgpuStream {
     /// `words` is taken by value so a miss hands it to the cache as the key
     /// without cloning. A hit's buffer bytes always equal the key bytes, so it
     /// is byte-identical to what the miss path would have built and uploaded.
-    pub(crate) fn info_uniform(&mut self, words: Vec<u64>) -> WgpuResource {
+    pub(crate) fn info_uniform(&mut self, words: Vec<u64>) -> Result<WgpuResource, IoError> {
         let size = core::mem::size_of_val(words.as_slice());
         if !self.info_cache.should_cache(size) {
             return self.create_uniform(bytemuck::cast_slice(&words));
         }
         if let Some((_handle, resource)) = self.info_cache.get(&words) {
-            return resource;
+            return Ok(resource);
         }
-        let (handle, resource) = self.auxiliary.reserve_uniform(size as u64);
+        let (handle, resource) = self.auxiliary.reserve_uniform(size as u64)?;
         self.write_to_buffer(&resource, bytemuck::cast_slice(&words));
         self.info_cache.insert(words, (handle, resource.clone()));
-        resource
+        Ok(resource)
     }
 
     /// Copies into a mapped buffer, skipping staging. Returns `false` to fall back to the queue.

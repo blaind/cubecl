@@ -146,11 +146,13 @@ impl AuxiliaryMemory {
     /// long as a clone of it is held (the info cache holds one for cached
     /// metadata buffers), on top of the per-flush retention in
     /// `queued_uniforms`.
-    pub(crate) fn reserve_uniform(&mut self, size: u64) -> (ManagedMemoryHandle, WgpuResource) {
+    pub(crate) fn reserve_uniform(
+        &mut self,
+        size: u64,
+    ) -> Result<(ManagedMemoryHandle, WgpuResource), IoError> {
         let slice = self
             .uniforms
-            .reserve(size, PageUpdate::Allow, &mut self.failures)
-            .expect("Must have enough memory for a uniform");
+            .reserve(size, PageUpdate::Allow, &mut self.failures)?;
         self.queued_uniforms.push(slice.clone());
         let retained = slice.clone();
         let handle = self
@@ -162,7 +164,7 @@ impl AuxiliaryMemory {
             .storage()
             .get(&handle)
             .expect("Failed to get the uniform's storage!");
-        (retained, resource)
+        Ok((retained, resource))
     }
 
     /// Give back every uniform page nothing uses. The info cache holds

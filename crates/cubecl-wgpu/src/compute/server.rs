@@ -523,9 +523,10 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     fn check(
         &mut self,
         handles: Vec<BufferBinding>,
-        _stream_id: StreamId,
+        stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        self.scheduler.ensure_written(handles.iter())
+        self.scheduler.ensure_written(handles.iter())?;
+        self.scheduler.stream(&stream_id).ensure_trusted()
     }
 
     unsafe fn launch(
@@ -979,6 +980,7 @@ impl<C: WgpuCompiler> ServerStorage for WgpuServer<C> {
         }
         self.scheduler.execute_streams(streams);
         let stream = self.scheduler.stream(&binding.stream);
+        stream.ensure_trusted()?;
         Ok(stream.memory.managed_resource(
             binding.memory,
             binding.offset_start,

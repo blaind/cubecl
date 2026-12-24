@@ -7,7 +7,7 @@ use crate::{
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicUsize;
 use cubecl_common::{bytes::Bytes, pool::LeaseHandle, profile::TimingMethod};
-use cubecl_core::server::{BufferBinding, DeviceCaptures, ServerError};
+use cubecl_core::server::{BufferBinding, DeviceCaptures, IoError, ServerError};
 use cubecl_core::{CubeCount, MemoryConfiguration, server::MetadataBindingInfo, zspace::SmallVec};
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
@@ -184,15 +184,24 @@ impl ScheduledWgpuBackend {
 
 pub type Addresses = SmallVec<[u64; 8]>;
 
+/// What a launch binds, what it only keeps alive because its kernel reaches it by address, and
+/// those addresses.
+type LaunchResources = (Vec<WgpuResource>, Vec<WgpuResource>, Option<Addresses>);
+
 impl BindingsResource {
     /// Converts metadata and scalar bindings into WGPU resources for a stream.
-    pub fn into_resources(
+    ///
+    /// # Errors
+    ///
+    /// Fails when the device has no memory for the uniforms.
+    pub(crate) fn into_resources(
         mut self,
         stream: &mut WgpuStream,
-    ) -> (Vec<WgpuResource>, Vec<WgpuResource>, Option<Addresses>) {
+    ) -> Result<LaunchResources, IoError> {
         let info = (!self.info.data.is_empty())
-            .then(|| stream.info_uniform(core::mem::take(&mut self.info.data)));
-        match self.compiler_info {
+            .then(|| stream.info_uniform(core::mem::take(&mut self.info.data)))
+            .transpose()?;
+        Ok(match self.compiler_info {
             CompilerInfo::Vulkan { params_transfer } => {
                 let addresses = self
                     .resources
@@ -207,7 +216,7 @@ impl BindingsResource {
                     ParamsTransfer::Immediate => (vec![], self.resources, Some(addresses)),
                     ParamsTransfer::Uniform => {
                         let address_buffer =
-                            stream.create_uniform(bytemuck::cast_slice(&addresses));
+                            stream.create_uniform(bytemuck::cast_slice(&addresses))?;
                         (vec![address_buffer], self.resources, None)
                     }
                 }
@@ -218,7 +227,7 @@ impl BindingsResource {
                 }
                 (self.resources, vec![], None)
             }
-        }
+        })
     }
 }
 

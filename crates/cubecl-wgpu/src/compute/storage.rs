@@ -313,22 +313,47 @@ fn invalid(reason: String) -> IoError {
 }
 
 impl WgpuStorage {
-    #[cfg(feature = "spirv")]
     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<WgpuMemory, IoError> {
+        // wgpu currently doesn't expose this, even though it's used internally for acceleration
+        // structures. While we could use the acceleration structure input flag, that would
+        // then require ray tracing to be supported. So we need to allocate manually, then import
+        // the native buffer into wgpu using `from_raw_managed`.
+        // This actually skips some of the buffer batching stuff we don't really want in `gpu_allocator`.
+        #[cfg(feature = "spirv")]
         if self.vk_storage {
-            // wgpu currently doesn't expose this, even though it's used internally for acceleration
-            // structures. While we could use the acceleration structure input flag, that would
-            // then require ray tracing to be supported. So we need to allocate manually, then import
-            // the native buffer into wgpu using `from_raw_managed`.
-            // This actually skips some of the buffer batching stuff we don't really want in `gpu_allocator`.
-            crate::backend::vulkan::create_storage_buffer(&self.device, desc)
-        } else {
-            Ok(WgpuMemory::new(self.device.create_buffer(desc), None))
+            return crate::backend::vulkan::create_storage_buffer(&self.device, desc);
         }
+        Ok(WgpuMemory::new(
+            create_wgpu_buffer(&self.device, desc)?,
+            None,
+        ))
     }
+}
 
-    #[cfg(not(feature = "spirv"))]
-    fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<WgpuMemory, IoError> {
-        Ok(WgpuMemory::new(self.device.create_buffer(desc), None))
+/// Creates a buffer, or on native returns [`IoError::OutOfMemory`] when the device has no room
+/// for it.
+///
+/// wgpu hands out an invalid buffer then, and tells only the device's uncaptured-error handler.
+/// The device drops every submission that names such a buffer, with all the other work in it, so a
+/// read of that work's outputs returns whatever they held before.
+fn create_wgpu_buffer(
+    device: &wgpu::Device,
+    desc: &wgpu::BufferDescriptor<'_>,
+) -> Result<wgpu::Buffer, IoError> {
+    // A browser reports the failure asynchronously, to the uncaptured-error handler.
+    #[cfg(target_family = "wasm")]
+    return Ok(device.create_buffer(desc));
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buffer = device.create_buffer(desc);
+        match cubecl_environment::future::block_on(scope.pop()) {
+            Some(_) => Err(IoError::OutOfMemory {
+                size: desc.size,
+                backtrace: BackTrace::capture(),
+            }),
+            None => Ok(buffer),
+        }
     }
 }
