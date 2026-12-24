@@ -4,9 +4,13 @@
 //! which on a registered device is its owner's. The device drops all work on such a buffer, so
 //! whoever takes the result would get whatever its memory held.
 //!
-//! The devices here may use a small part of the card's memory. The driver counts what this process
-//! uses, so other programs keep theirs. SPIR-V kernels need a device that `CubeCL` requested, which
-//! takes no budget, and their allocations do not go through wgpu.
+//! One device here may use a small part of the card's memory. The driver counts what this process
+//! uses, so other programs keep theirs. But it also refuses the buffers that wgpu needs for a
+//! write then, which a full card does not, and wgpu gives the device up. So the other devices have
+//! a limit of the runtime.
+//!
+//! SPIR-V kernels need a device that `CubeCL` requested, which takes no budget, and their
+//! allocations do not go through wgpu.
 #![cfg(not(any(target_family = "wasm", target_os = "macos", feature = "spirv")))]
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -26,9 +30,11 @@ use cubecl_wgpu::{
 /// Percent of the card's memory that a device may use.
 const SMALL: u8 = 2;
 const BLOCK: usize = 16 << 20;
-/// The smallest page of uniforms.
-const UNIFORMS: usize = 32 << 10;
-const WORDS: usize = BLOCK / size_of::<u32>();
+/// A result of a run.
+const RESULT: usize = 4 << 20;
+const WORDS: usize = RESULT / size_of::<u32>();
+/// The most memory of a device with a limit.
+const LIMIT: u64 = 64 << 20;
 
 #[cube(launch)]
 fn add(input: &[u32], out: &mut [u32], amount: u32) {
@@ -43,20 +49,28 @@ static MEMORY: Mutex<()> = Mutex::new(());
 /// A registered device with little memory.
 struct SmallDevice {
     client: Client,
-    device: wgpu::Device,
     /// What the handler of its owner heard.
     errors: Arc<Mutex<Vec<String>>>,
     _alone: MutexGuard<'static, ()>,
 }
 
 impl SmallDevice {
-    /// `None` without a Vulkan adapter.
-    fn new() -> Option<Self> {
+    /// The driver keeps the budget. `None` without a Vulkan adapter.
+    fn with_budget() -> Option<Self> {
+        Self::new(Some(SMALL), None)
+    }
+
+    /// The runtime keeps the limit. `None` without a Vulkan adapter.
+    fn with_limit() -> Option<Self> {
+        Self::new(None, Some(LIMIT))
+    }
+
+    fn new(budget: Option<u8>, max_memory: Option<u64>) -> Option<Self> {
         let alone = MEMORY.lock().unwrap_or_else(PoisonError::into_inner);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
-                for_resource_creation: Some(SMALL),
+                for_resource_creation: budget,
                 for_device_loss: None,
             },
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -86,37 +100,34 @@ impl SmallDevice {
             device: device.clone(),
             queue,
         };
-        let registered = init_device(setup, RuntimeOptions::default());
+        let options = RuntimeOptions {
+            max_memory,
+            ..RuntimeOptions::default()
+        };
+        let registered = init_device(setup, options);
         Some(Self {
             client: <WgpuRuntime>::client(&registered),
-            device,
             errors,
             _alone: alone,
         })
     }
 
-    /// Take its memory, until there is none for a page of uniforms. `None` if the driver has no
-    /// budget to keep to.
-    fn fill(&self) -> Option<Vec<wgpu::Buffer>> {
-        let mut taken = Vec::new();
-        let mut left: usize = 2 << 30;
-        for size in [BLOCK, 1 << 20, UNIFORMS] {
-            loop {
-                left = left.checked_sub(size)?;
-                let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size: size as u64,
-                    usage: wgpu::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                });
-                if block_on(scope.pop()).is_some() {
-                    break;
+    /// Take the rest of its limit, so that there is no page left for the arguments of a launch.
+    fn fill(&self) -> Vec<Handle> {
+        let take = |()| {
+            let mut taken = Vec::new();
+            for size in [1 << 20, 1 << 10, 32] {
+                loop {
+                    let buffer = self.client.empty(size);
+                    if self.client.check([&buffer]).is_err() {
+                        break;
+                    }
+                    taken.push(buffer);
                 }
-                taken.push(buffer);
             }
-        }
-        Some(taken)
+            taken
+        };
+        self.client.memory_dedicated_allocation((), take)
     }
 
     /// The buffer, by every way it can leave: a read, one that is awaited, the bare resource, and
@@ -148,7 +159,7 @@ impl SmallDevice {
     }
 
     fn plus_one(&self, input: &Handle) -> Handle {
-        let output = self.client.empty(BLOCK);
+        let output = self.client.empty(RESULT);
         self.launch_add(input, &output, 1);
         output
     }
@@ -160,75 +171,99 @@ impl SmallDevice {
 }
 
 macro_rules! small_device {
-    () => {
-        match SmallDevice::new() {
+    ($kind:ident) => {
+        match SmallDevice::$kind() {
             Some(small) => small,
             None => return eprintln!("skipped, because there is no Vulkan adapter"),
         }
     };
 }
 
-macro_rules! or_skip {
-    ($taken:expr) => {
-        match $taken {
-            Some(taken) => taken,
-            None => return eprintln!("skipped, because this driver has no memory budget"),
-        }
+/// wgpu hands out an invalid buffer then. Nothing is written here, because wgpu needs memory for a
+/// write as well, see above.
+#[test]
+fn a_buffer_that_the_driver_refuses_carries_the_failure() {
+    let small = small_device!(with_budget);
+    // 2 GiB, of which the device gets a few hundred MiB.
+    let mut kept = Vec::new();
+    let refused = (0..128).find_map(|_| {
+        let buffer = small.client.empty(BLOCK);
+        let refused = small.client.check([&buffer]).err();
+        kept.push(buffer);
+        refused
+    });
+    let Some(err) = refused else {
+        return eprintln!("skipped, because this driver has no memory budget");
     };
+    assert!(err.to_string().contains("out of device memory"), "{err}");
+    assert!(!err.is_device_poisoned(), "{err}");
+    // The owner of the device hears nothing of it, since the buffer says it.
+    assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
 }
 
 #[test]
 fn only_what_depends_on_a_failed_allocation_fails() {
-    let small = small_device!();
+    let small = small_device!(with_limit);
     let mut kept = vec![small.filled(WORDS, 0)];
-    let mut failed = None;
-    // 2 GiB, of which the device gets a few hundred MiB.
-    for step in 1..=128 {
-        let next = small.plus_one(&kept[step - 1]);
-        kept.push(next.clone());
-        if step % 8 != 0 {
-            continue;
-        }
-        match small.client.read_one(next) {
-            Ok(bytes) => assert!(u32::from_bytes(&bytes).iter().all(|&it| it == step as u32)),
-            Err(_) => {
-                failed = Some(step);
-                break;
-            }
-        }
+    for step in 0..32 {
+        kept.push(small.plus_one(&kept[step]));
     }
-    let failed = or_skip!(failed);
-    for way_out in small.take(&kept[failed]) {
-        let err = way_out.expect_err("this was never computed");
-        assert!(err.to_string().contains("out of device memory"), "{err}");
-        assert!(!err.is_device_poisoned(), "{err}");
+    let failed = kept.iter().position(|it| small.client.check([it]).is_err());
+    let failed = failed.expect("this is twice the limit");
+    for result in &kept[failed..] {
+        for way_out in small.take(result) {
+            let err = way_out.expect_err("this was never computed");
+            assert!(err.to_string().contains("out of device memory"), "{err}");
+            assert!(!err.is_device_poisoned(), "{err}");
+        }
     }
 
     // What the device computed before is still right.
-    let [read, awaited, resource, checked] = small.take(&kept[1]);
-    assert_eq!(read.unwrap(), vec![1; WORDS]);
-    assert_eq!(awaited.unwrap(), vec![1; WORDS]);
+    let [read, awaited, resource, checked] = small.take(&kept[failed - 1]);
+    assert_eq!(read.unwrap(), vec![failed as u32 - 1; WORDS]);
+    assert_eq!(awaited.unwrap(), vec![failed as u32 - 1; WORDS]);
     assert!(resource.is_ok());
     assert!(checked.is_ok());
 
     // With its memory back, the device goes on.
     kept.truncate(1);
-    small.client.memory_cleanup().unwrap();
     let [again, ..] = small.take(&small.plus_one(&kept[0]));
     assert_eq!(again.unwrap(), vec![1; WORDS]);
     assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
 }
 
+/// The limit is one for all streams, and dropped buffers count no more.
+#[test]
+fn a_runtime_takes_no_more_than_its_limit() {
+    let small = small_device!(with_limit);
+    let has_room = || {
+        let buffer = small.client.empty(1 << 20);
+        small.client.check([&buffer]).is_ok()
+    };
+    assert!(has_room());
+    small.client.memory_cleanup().unwrap();
+
+    let taken = small.fill();
+    let bytes: u64 = taken.iter().map(Handle::size).sum();
+    assert!((LIMIT - 32..=LIMIT).contains(&bytes), "{bytes}");
+    assert!(!has_room());
+    std::thread::scope(|scope| assert!(!scope.spawn(has_room).join().unwrap()));
+
+    drop(taken);
+    small.client.memory_cleanup().unwrap();
+    assert!(has_room());
+}
+
 /// Every launch needs a little memory for its arguments as well.
 #[test]
 fn nothing_passes_for_a_result_after_a_lost_launch() {
-    let small = small_device!();
+    let small = small_device!(with_limit);
     let input = small.filled(1024, 0);
     let output = small.filled(1024, u32::MAX);
     small.client.flush().unwrap();
-    let _taken = or_skip!(small.fill());
+    let _taken = small.fill();
 
-    // The first launch of all, so no page of uniforms is there yet.
+    // The first launch of all, so there is no page for arguments yet.
     small.launch_add(&input, &output, 1);
 
     for way_out in small.take(&output) {

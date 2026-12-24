@@ -352,6 +352,13 @@ pub struct RuntimeOptions {
     pub tasks_max: usize,
     /// Configures the memory management.
     pub memory_config: MemoryConfiguration,
+    /// The most bytes to take from the device for buffers and the arguments of kernels, over all
+    /// streams, or `None` for as many as it has. Beyond it an allocation fails with
+    /// [`IoError::OutOfMemory`](cubecl_core::server::IoError::OutOfMemory), as on a full device.
+    ///
+    /// For an owner of the device that needs memory for itself, and to test what a program does
+    /// when there is none left.
+    pub max_memory: Option<u64>,
 }
 
 impl Default for RuntimeOptions {
@@ -384,9 +391,25 @@ impl RuntimeOptions {
                 }
             },
         };
+        let max_memory = match std::env::var("CUBECL_WGPU_MAX_MEMORY") {
+            Ok(value) => Some(
+                value
+                    .parse()
+                    .map_err(|_| WgpuInitError::InvalidConfiguration {
+                        message: "CUBECL_WGPU_MAX_MEMORY must be a positive number of bytes".into(),
+                    })?,
+            ),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(err) => {
+                return Err(WgpuInitError::InvalidConfiguration {
+                    message: err.to_string(),
+                });
+            }
+        };
         let options = Self {
             tasks_max,
             memory_config: MemoryConfiguration::default(),
+            max_memory,
         };
         options.validate()?;
         Ok(options)
@@ -396,6 +419,11 @@ impl RuntimeOptions {
         if self.tasks_max == 0 {
             return Err(WgpuInitError::InvalidConfiguration {
                 message: "tasks_max must be greater than zero".into(),
+            });
+        }
+        if self.max_memory == Some(0) {
+            return Err(WgpuInitError::InvalidConfiguration {
+                message: "max_memory must be greater than zero".into(),
             });
         }
         Ok(())
@@ -824,6 +852,7 @@ fn try_create_server<C: WgpuCompiler>(
     Ok(WgpuServer::new(
         memory_properties,
         options.memory_config,
+        options.max_memory,
         compilation_options,
         setup.device.clone(),
         setup.queue,

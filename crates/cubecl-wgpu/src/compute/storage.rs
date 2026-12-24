@@ -2,7 +2,15 @@ use cubecl_core::server::IoError;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::collections::HashMap;
 use cubecl_server::storage::{ComputeStorage, StorageHandle, StorageId, StorageUtilization};
-use std::{any::Any, num::NonZeroU64, ptr::NonNull, sync::Arc};
+use std::{
+    any::Any,
+    num::NonZeroU64,
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use wgpu::BufferUsages;
 
 /// The usages an external buffer needs: kernels bind it, reads copy out of it and writes copy
@@ -16,6 +24,39 @@ const EXTERNAL_USAGES: BufferUsages = BufferUsages::STORAGE
 /// 32 bytes covers the largest possible binding type (`vec4<f64>`).
 const MIN_BUFFER_SIZE: u64 = 32;
 
+/// The memory that a runtime may take from its device, over all its streams.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MemoryLimit {
+    max: Option<u64>,
+    taken: Arc<AtomicU64>,
+}
+
+impl MemoryLimit {
+    pub(crate) fn new(max: Option<u64>) -> Self {
+        Self {
+            max,
+            taken: Arc::default(),
+        }
+    }
+
+    fn take(&self, size: u64) -> Result<(), IoError> {
+        let max = self.max.unwrap_or(u64::MAX);
+        self.taken
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
+                taken.checked_add(size).filter(|&taken| taken <= max)
+            })
+            .map(|_| ())
+            .map_err(|_| IoError::OutOfMemory {
+                size,
+                backtrace: BackTrace::capture(),
+            })
+    }
+
+    fn give_back(&self, size: u64) {
+        self.taken.fetch_sub(size, Ordering::Relaxed);
+    }
+}
+
 /// Buffer storage for wgpu.
 pub struct WgpuStorage {
     memory: HashMap<StorageId, WgpuMemory>,
@@ -23,6 +64,8 @@ pub struct WgpuStorage {
     external: HashMap<StorageId, WgpuMemory>,
     /// The bytes `memory` holds.
     allocated: u64,
+    /// What `memory` counts against.
+    limit: MemoryLimit,
     device: wgpu::Device,
     buffer_usages: BufferUsages,
     mem_alignment: usize,
@@ -157,11 +200,24 @@ impl WgpuStorage {
             memory: HashMap::new(),
             external: HashMap::new(),
             allocated: 0,
+            limit: MemoryLimit::default(),
             device,
             buffer_usages: usages,
             mem_alignment,
             vk_storage,
         }
+    }
+
+    /// Fail an allocation beyond `limit`, which other storages may share.
+    pub(crate) fn with_limit(mut self, limit: MemoryLimit) -> Self {
+        self.limit = limit;
+        self
+    }
+}
+
+impl Drop for WgpuStorage {
+    fn drop(&mut self) {
+        self.limit.give_back(self.allocated);
     }
 }
 
@@ -202,12 +258,15 @@ impl ComputeStorage for WgpuStorage {
 
         let alloc_size = size.max(MIN_BUFFER_SIZE);
 
-        let memory = self.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: alloc_size,
-            usage: self.buffer_usages,
-            mapped_at_creation: false,
-        })?;
+        self.limit.take(alloc_size)?;
+        let memory = self
+            .create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: alloc_size,
+                usage: self.buffer_usages,
+                mapped_at_creation: false,
+            })
+            .inspect_err(|_| self.limit.give_back(alloc_size))?;
 
         self.memory.insert(id, memory);
         self.allocated += alloc_size;
@@ -290,6 +349,7 @@ impl ComputeStorage for WgpuStorage {
     fn dealloc(&mut self, id: StorageId) {
         if let Some(memory) = self.memory.remove(&id) {
             self.allocated -= memory.buffer.size();
+            self.limit.give_back(memory.buffer.size());
         } else {
             // Forgetting an external buffer hands it back to its owner.
             self.external.remove(&id);

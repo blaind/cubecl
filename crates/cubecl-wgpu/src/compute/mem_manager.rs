@@ -1,7 +1,7 @@
 //! A wgpu stream's memories: the main one every buffer a user allocates lives
 //! in, and the ones the stream keeps for its own reads and launches.
 
-use crate::{WgpuResource, WgpuStorage};
+use crate::{WgpuResource, WgpuStorage, compute::storage::MemoryLimit};
 use cubecl_core::{MemoryConfiguration, server::IoError};
 use cubecl_environment::sync::Arc;
 use cubecl_ir::MemoryDeviceProperties;
@@ -26,6 +26,7 @@ pub(crate) fn main_memory(
     config: MemoryConfiguration,
     logger: Arc<ServerLogger>,
     use_vulkan_compiler: bool,
+    limit: MemoryLimit,
 ) -> MemoryManagement<WgpuStorage> {
     MemoryManagement::from_configuration(
         WgpuStorage::new(
@@ -36,7 +37,8 @@ pub(crate) fn main_memory(
                 | BufferUsages::COPY_DST
                 | BufferUsages::INDIRECT,
             use_vulkan_compiler,
-        ),
+        )
+        .with_limit(limit),
         properties,
         config,
         logger,
@@ -71,7 +73,9 @@ impl AuxiliaryMemory {
         properties: &MemoryDeviceProperties,
         logger: Arc<ServerLogger>,
         use_vulkan_compiler: bool,
+        limit: MemoryLimit,
     ) -> Self {
+        // The limit is on the memory of the device, and staging buffers are the host's.
         let staging = MemoryManagement::from_configuration(
             WgpuStorage::new(
                 wgpu::COPY_BUFFER_ALIGNMENT as usize,
@@ -94,7 +98,8 @@ impl AuxiliaryMemory {
                 device.clone(),
                 BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_DST,
                 use_vulkan_compiler,
-            ),
+            )
+            .with_limit(limit),
             properties,
             MemoryConfiguration::ExclusivePages,
             logger,

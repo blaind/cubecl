@@ -133,6 +133,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
     pub fn new(
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
+        max_memory: Option<u64>,
         compilation_options: WgpuCompilationOptions,
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -150,6 +151,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
             queue.clone(),
             memory_properties,
             memory_config,
+            max_memory,
             timing_method,
             backend,
             tasks_max,

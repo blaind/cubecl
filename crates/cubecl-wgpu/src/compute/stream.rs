@@ -8,6 +8,7 @@ use crate::compute::copies::WgpuCopies;
 use crate::compute::device_poison::PoisonWatch;
 use crate::{
     WgpuResource, WgpuStorage,
+    compute::storage::MemoryLimit,
     controller::WgpuAllocController,
     schedule::{Addresses, ScheduleTask},
 };
@@ -181,11 +182,12 @@ impl WgpuStream {
 
     /// Creates a new WGPU stream.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
+        memory_limit: MemoryLimit,
         timing_method: TimingMethod,
         timing_budget: Arc<TimestampQuerySetBudget>,
         timestamp_sampling: TimestampSampling,
@@ -220,9 +222,15 @@ impl WgpuStream {
             memory_config,
             logger.clone(),
             use_vulkan_compiler,
+            memory_limit.clone(),
         );
-        let auxiliary =
-            AuxiliaryMemory::new(&device, &memory_properties, logger, use_vulkan_compiler);
+        let auxiliary = AuxiliaryMemory::new(
+            &device,
+            &memory_properties,
+            logger,
+            use_vulkan_compiler,
+            memory_limit,
+        );
 
         Self {
             memory,
