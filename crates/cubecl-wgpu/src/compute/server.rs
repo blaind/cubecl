@@ -37,7 +37,8 @@ use cubecl_server::compiler::CompilationRecording;
 #[cfg(feature = "spirv")]
 use cubecl_server::compiler::{KernelCacheKey, compilation_store, store_compiled};
 use cubecl_server::memory_management::{
-    ExternalRelease, ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
+    Cleanup, ExternalRelease, ManagedMemoryHandle, PageUpdate, SharedMemoryBindings,
+    StreamMemoryReport,
     relocation::{RelocatingStreams, RelocationReason},
 };
 use cubecl_server::{
@@ -339,6 +340,29 @@ impl<C: WgpuCompiler> WgpuServer<C> {
 
         Ok((pipeline, compiler_info, io))
     }
+
+    /// Give the pages that no buffer uses back to the device, and wait until it has them. Returns
+    /// whether there were any.
+    ///
+    /// The streams keep the pages of dropped buffers for the next ones of about the same size, so
+    /// a device can be full with nothing in use. Only for a device that just refused memory: it
+    /// finishes all work first.
+    fn release_unused_pages(&mut self) -> bool {
+        self.scheduler.flush_all();
+        let stream_ids: Vec<_> = self.scheduler.stream_ids().collect();
+        let mut released = false;
+        for stream_id in stream_ids {
+            let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
+            let before = stream.memory.bytes_allocated();
+            stream.memory.cleanup_allocated(Cleanup::Explicit, failures);
+            released |= stream.memory.bytes_allocated() < before;
+        }
+        // The device frees a buffer once the work that used it is done.
+        if released && let Err(err) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            log::warn!("wgpu: waiting for unused memory failed ({err})");
+        }
+        released
+    }
 }
 
 impl<C: WgpuCompiler> Server for WgpuServer<C> {
@@ -372,7 +396,18 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         relocating.relocate_when_wanted();
         let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
         let update = stream.capturing.page_update();
-        let reserved = match stream.memory.reserve(size, update, failures) {
+        let mut reserved = stream.memory.reserve(size, update, failures);
+        // Pages of other sizes may hold nothing but what was dropped. While a stream records, no
+        // page may go.
+        if matches!(reserved, Err(IoError::OutOfMemory { .. }))
+            && update == PageUpdate::Allow
+            && self.release_unused_pages()
+        {
+            let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
+            reserved = stream.memory.reserve(size, update, failures);
+        }
+        let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
+        let reserved = match reserved {
             Ok(reserved) => reserved,
             // The recording now misses whatever this memory was for, and
             // `end_capture` reports that: the handle stays unbound, and

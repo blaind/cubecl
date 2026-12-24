@@ -231,6 +231,19 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
             || "Manual memory cleanup ...".to_string(),
         );
 
+        self.external.cleanup(
+            &mut self.storage,
+            self.alloc_reserve_count,
+            cleanup,
+            failures,
+        );
+
+        self.cleanup_allocated(cleanup, failures);
+    }
+
+    /// Like [`cleanup`](Self::cleanup), but only of what this memory allocated itself: an owner of
+    /// external storage does not get it back.
+    pub fn cleanup_allocated(&mut self, cleanup: Cleanup, failures: &mut ErrorGraph) {
         self.persistent.cleanup(
             &mut self.storage,
             self.alloc_reserve_count,
@@ -242,13 +255,6 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
         if self.dedicated.reclaim(&mut self.storage, failures) {
             self.storage.flush();
         }
-
-        self.external.cleanup(
-            &mut self.storage,
-            self.alloc_reserve_count,
-            cleanup,
-            failures,
-        );
 
         self.pools.cleanup(
             &mut self.storage,

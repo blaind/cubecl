@@ -343,6 +343,28 @@ fn a_recording_without_memory_for_arguments_fails_alone() {
     assert_eq!(read.unwrap(), vec![5; 1024]);
 }
 
+/// The pages of a run stay with the runtime for buffers of about the same size, so the next run
+/// may need them back.
+#[test]
+fn a_run_that_filled_the_device_leaves_no_trace() {
+    let small = small_device!(with_limit);
+    let input = small.filled(WORDS, 1);
+    for _ in 0..2 {
+        let kept = small.run(&input);
+        let fitted = small.fitted(&kept);
+        assert!((5..16).contains(&fitted), "{fitted}");
+        drop(kept);
+
+        small.compute(16);
+        small.compute(20 << 20);
+        // Another thread has a stream and pages of its own.
+        std::thread::scope(|scope| {
+            scope.spawn(|| small.compute(24 << 20));
+        });
+    }
+    assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
+}
+
 /// The results take all memory before the first launch leaves the queue, and that one needs some
 /// for its arguments.
 #[test]
