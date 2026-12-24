@@ -262,6 +262,8 @@ pub(crate) struct Batch {
 pub(crate) struct BatchEntry {
     pub(crate) index: usize,
     pub(crate) groups: Vec<GroupId>,
+    /// The priority within the group that brought it in first. `None` without a group.
+    pub(crate) priority: Option<i8>,
 }
 
 impl Batch {
@@ -292,6 +294,7 @@ impl Batch {
             None => self.entries.push(BatchEntry {
                 index: planned.index,
                 groups: vec![planned.group],
+                priority: Some(planned.priority),
             }),
         }
     }
@@ -300,6 +303,7 @@ impl Batch {
         self.entries.push(BatchEntry {
             index,
             groups: Vec::new(),
+            priority: None,
         });
     }
 }
@@ -1002,19 +1006,20 @@ mod tests {
         let key = FakeAutotuneKey;
         let mut plan = TunePlan::new(&key, &[tunable0, tunable1, tunable2, tunable3, tunable4]);
         let batch = plan.next();
-        let entry = |index, groups: &[GroupId]| BatchEntry {
+        let entry = |index, groups: &[GroupId], priority| BatchEntry {
             index,
             groups: groups.to_vec(),
+            priority,
         };
 
         assert_eq!(
             batch.entries,
             vec![
-                entry(1, &[ordered.id]),
-                entry(2, &[cutoff.id]),
-                entry(4, &[cutoff.id, ordered.id]),
-                entry(3, &[ordered.id]),
-                entry(0, &[]),
+                entry(1, &[ordered.id], Some(2)),
+                entry(2, &[cutoff.id], Some(2)),
+                entry(4, &[cutoff.id, ordered.id], Some(2)),
+                entry(3, &[ordered.id], Some(1)),
+                entry(0, &[], None),
             ]
         );
         assert_eq!(batch.patience, HashMap::from_iter([(ordered.id, patience)]));
@@ -1039,6 +1044,7 @@ mod tests {
             vec![BatchEntry {
                 index: 0,
                 groups: vec![ordered.id],
+                priority: Some(2),
             }]
         );
     }

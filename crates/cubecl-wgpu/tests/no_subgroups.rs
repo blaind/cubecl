@@ -95,8 +95,8 @@ fn a_guess_passes_over_a_kernel_that_the_device_cannot_run() {
         };
         let key = |_: &(Client, Handle, Handle)| "key".to_string();
         TunableSet::<String, (Client, Handle, Handle), ()>::new(key, CloneInputGenerator)
-            .with(tunable("sum_of_plane", launch_sum))
             .with(tunable("double", launch_double))
+            .with(tunable("sum_of_plane", launch_sum))
     });
     for _ in 0..2 {
         let output = client.empty(LENGTH * size_of::<u32>());

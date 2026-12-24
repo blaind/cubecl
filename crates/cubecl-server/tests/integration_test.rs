@@ -15,14 +15,14 @@ use cubecl_server::server::{
 use cubecl_server::storage::BytesResource;
 use cubecl_server::{
     local_tuner,
-    tune::{LocalTuner, TunableSet},
+    tune::{CloneInputGenerator, LocalTuner, Tunable, TunableSet},
 };
 use dummy::*;
 use std::{
     pin::pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, channel},
     },
     task::{Context, Waker},
@@ -401,7 +401,7 @@ fn autotune_basic_multiplication_execution() {
     assert_eq!(obtained_resource, Vec::from([0, 4, 8]));
 }
 
-/// Work on an untuned stream starts no round: it takes a guess, here the first tunable. A pick that
+/// Work on an untuned stream starts no round: it takes a guess, here the last tunable. A pick that
 /// another stream has settled still serves it.
 #[test_log::test]
 #[cfg(feature = "std")]
@@ -419,20 +419,62 @@ fn an_untuned_stream_starts_no_round_and_uses_a_settled_pick() {
     let untuned = StreamId::current().untuned();
     assert!(untuned.is_untuned() && !StreamId::current().is_untuned());
 
-    // The first multiplication is wrong, so the result tells which one ran.
-    let set = TUNER.init(&id, || {
-        dummy::multiplication_set(test_client(&DummyDevice), addition_shapes())
-    });
-    let multiply = |stream: StreamId| {
+    // The last addition is wrong, and nothing else runs it once a round has settled on the other.
+    let guesses = Arc::new(AtomicUsize::new(0));
+    let set = TUNER.init(&id, identified_addition_initializer(guesses.clone()));
+    let add = |stream: StreamId| {
         let (handles, _) = addition_inputs(&client, &set);
-        let out = handles[2].clone();
         stream.executes(|| TUNER.execute(&id, &client, set.clone(), handles));
-        client.read_one(out).unwrap().to_vec()
+        guesses.swap(0, Ordering::Relaxed)
     };
-    assert_eq!(multiply(untuned), [0, 1, 2]);
-    assert_eq!(multiply(untuned), [0, 1, 2]);
-    assert_eq!(multiply(StreamId::current()), [0, 4, 8]);
-    assert_eq!(multiply(untuned), [0, 4, 8]);
+    assert_eq!(add(untuned), 1);
+    assert_eq!(add(untuned), 1);
+    assert!(add(StreamId::current()) > 0, "the round tries both");
+    assert_eq!(add(untuned), 0);
+}
+
+/// Asking a tunable that declines costs time, so a guess does it once for each key. If the pick
+/// declines later, the next one takes over.
+#[test_log::test]
+#[cfg(feature = "std")]
+#[serial_test::serial]
+fn a_guess_asks_the_tunables_that_decline_once() {
+    static TUNER: LocalTuner<String, String> =
+        local_tuner!("a_guess_asks_the_tunables_that_decline_once");
+    let client = test_client(&DummyDevice);
+    let id = "test".to_string();
+    // How often each tunable was asked
+    let asked = Arc::new([const { AtomicUsize::new(0) }; 3]);
+    let is_broken = Arc::new(AtomicBool::new(false));
+    let (counts, broken) = (asked.clone(), is_broken.clone());
+    let set = TUNER.init(&id, move || {
+        let ask = |index: usize, answer: Box<dyn Fn() -> bool + Send + Sync>| {
+            let counts = counts.clone();
+            Tunable::new(&format!("{index}"), move |_: ()| {
+                counts[index].fetch_add(1, Ordering::Relaxed);
+                answer().then_some(()).ok_or("not for this input")
+            })
+        };
+        let broken = broken.clone();
+        TunableSet::<String, (), ()>::new(|_: &()| "key".to_string(), CloneInputGenerator)
+            .with(ask(0, Box::new(|| true)))
+            .with(ask(1, Box::new(move || !broken.load(Ordering::Relaxed))))
+            .with(ask(2, Box::new(|| false)))
+    });
+    let asked_in = |runs: usize| {
+        for _ in 0..runs {
+            let untuned = StreamId::current().untuned();
+            untuned.executes(|| TUNER.execute(&id, &client, set.clone(), ()));
+        }
+        asked
+            .each_ref()
+            .map(|count| count.swap(0, Ordering::Relaxed))
+    };
+    assert_eq!(asked_in(3), [0, 3, 1]);
+
+    is_broken.store(true, Ordering::Relaxed);
+    assert_eq!(asked_in(1), [1, 2, 1]);
+    assert_eq!(asked_in(3), [3, 0, 0]);
 }
 
 /// A key no round has settled has no fastest identity, on a tuner that has settled another.

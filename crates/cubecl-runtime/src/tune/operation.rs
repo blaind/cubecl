@@ -2,9 +2,11 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::fmt::{Debug, Display};
 use core::hash::Hash;
 use cubecl_common::hash::StableHasher;
+use cubecl_environment::{collections::HashMap, sync::RwLock};
 use cubecl_ir::features::Plane;
 
 use alloc::format;
@@ -54,6 +56,8 @@ pub struct TunableSet<K: AutotuneKey, F: TuneInputs, Output: 'static, Id = ()> {
     bounds_gen: Option<Arc<dyn BoundsGenerator<K, F> + Send + Sync>>,
     eviction: Option<Arc<dyn Eviction<K, F> + Send + Sync>>,
     short_circuit: bool,
+    /// What [`best_guess`](Self::best_guess) picked for each key.
+    guesses: RwLock<HashMap<K, usize>>,
 }
 
 impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output, Id> {
@@ -66,6 +70,7 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
             bounds_gen: None,
             eviction: None,
             short_circuit: true,
+            guesses: RwLock::new(HashMap::new()),
         }
     }
 
@@ -133,21 +138,23 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
 
     /// Run the most promising tunable that accepts these inputs, without a measurement.
     ///
-    /// The groups state for each key which tunables are worth a try, so their plan is the best
-    /// guess there is. The others follow in order, because the first one always works.
+    /// The pick for a key is remembered, because asking the ones that decline costs time in every
+    /// call. Another one follows only if inputs with the same key are declined.
     pub(crate) fn best_guess<'a>(&self, client: &Client, key: &K, inputs: F::At<'a>) -> Output
     where
         F::At<'a>: Clone,
     {
-        let mut plan = self.plan(key);
-        let planned = core::iter::from_fn(|| {
-            let batch = plan.next();
-            (!batch.is_empty()).then(|| batch.indices())
-        });
+        let known = self.guesses.read().get(key).copied();
+        if let Some(index) = known
+            && let Ok(output) = self.fastest(index).execute(inputs.clone())
+        {
+            return output;
+        }
+
         // Without planes some tunables accept inputs for a kernel that does not compile. Only
         // then this looks for them, because it waits for the compiler.
         let has_planes = client.features().plane.contains(Plane::Ops);
-        for index in planned.flatten().chain(0..self.len()) {
+        for index in self.guess_order(key) {
             let refused = (!has_planes).then(|| client.refused_kernels());
             let Ok(output) = self.fastest(index).execute(inputs.clone()) else {
                 continue;
@@ -157,9 +164,35 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
             {
                 continue;
             }
+            self.guesses.write().insert(key.clone(), index);
             return output;
         }
         panic!("All autotune operations failed, no viable operation found.")
+    }
+
+    /// Every tunable, the most promising one for `key` first.
+    ///
+    /// The groups state which tunables are worth a try for a key and how much, so that comes
+    /// first. What is left is the order of the set, and it is read from its end: a set begins with
+    /// what works for every input, which is the fallback, and goes on to what is made for some
+    /// inputs and declines the others. So the last one that accepts is the most special one.
+    fn guess_order(&self, key: &K) -> Vec<usize> {
+        let mut plan = self.plan(key);
+        let batches = core::iter::from_fn(|| {
+            let batch = plan.next();
+            (!batch.is_empty()).then_some(batch.entries)
+        });
+        let mut order: Vec<usize> = batches
+            .flat_map(|mut entries| {
+                // Without a group a tunable states nothing, so it trails its batch.
+                entries.sort_by_key(|entry| Reverse((entry.priority, entry.index)));
+                entries.into_iter().map(|entry| entry.index)
+            })
+            .collect();
+        // What the groups rule out is still better than nothing.
+        let ruled_out: Vec<usize> = (0..self.len()).filter(|it| !order.contains(it)).collect();
+        order.extend(ruled_out);
+        order
     }
 
     /// What the tunable at `index` is [identified](Tunable::identified) by. The index is one
@@ -228,3 +261,57 @@ pub trait AutotuneKey:
 }
 
 impl AutotuneKey for String {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tune::{OrderedSettings, TuneGroup};
+
+    fn order(tunables: Vec<Tunable<String, (), ()>>) -> Vec<usize> {
+        let set =
+            TunableSet::<String, (), ()>::new(|_: &()| String::new(), |_: &String, _: &()| ());
+        let set = tunables.into_iter().fold(set, TunableSet::with);
+        set.guess_order(&String::new())
+    }
+
+    fn tunable() -> Tunable<String, (), ()> {
+        Tunable::new("fake", |()| Ok::<(), String>(()))
+    }
+
+    /// A set without groups begins with its fallback.
+    #[test]
+    fn a_guess_without_groups_starts_at_the_end() {
+        assert_eq!(
+            order(alloc::vec![tunable(), tunable(), tunable()]),
+            [2, 1, 0]
+        );
+    }
+
+    #[test]
+    fn a_guess_follows_the_groups_first() {
+        let likely = TuneGroup::new("likely", |_: &String| 2);
+        let unlikely = TuneGroup::new("unlikely", |_: &String| 1);
+        let tunables = alloc::vec![
+            tunable(),
+            tunable().group(&likely, |_| 3),
+            tunable().group(&likely, |_| 3),
+            tunable().group(&likely, |_| 1),
+            tunable().group(&unlikely, |_| 9),
+            tunable().group(&likely, |_| -1),
+        ];
+        assert_eq!(order(tunables), [2, 1, 0, 3, 4, 5]);
+    }
+
+    /// The members of an ordered group are all in one batch, and the best one is not the last.
+    #[test]
+    fn a_guess_follows_the_priorities_of_an_ordered_group() {
+        let ordered = TuneGroup::ordered("ordered", |_: &String| 1, OrderedSettings::default());
+        let tunables = alloc::vec![
+            tunable().group(&ordered, |_| 1),
+            tunable().group(&ordered, |_| 5),
+            tunable().group(&ordered, |_| 5),
+            tunable().group(&ordered, |_| 2),
+        ];
+        assert_eq!(order(tunables), [2, 1, 3, 0]);
+    }
+}
