@@ -929,9 +929,14 @@ mod custom_channel {
             }
         }
 
-        /// Forces a flush by filling the remaining buffer with no-op tasks.
+        /// Asks the server to run what is queued, also if that does not fill the buffer.
+        ///
+        /// The server fills the rest with no-op tasks when it gets there. Done here, the buffer
+        /// would be full at once, and while the server is busy, with a compilation for example,
+        /// the next task would wait for it although the queue is almost empty.
         pub fn flush(&self) {
-            self.state.pad_with_noops();
+            self.state.flush.store(true, Ordering::SeqCst);
+            self.state.wake();
         }
     }
 
@@ -945,6 +950,8 @@ mod custom_channel {
         available_index: AtomicU32,
         /// Number of tasks successfully written and ready for processing.
         enqueued_count: AtomicU32,
+        /// Set by [`DeviceClient::flush`] until the server has seen it.
+        flush: AtomicBool,
         /// Set by [`DeviceClient::request_shutdown`]; the server winds down
         /// once it is set and every client is dropped.
         shutdown: AtomicBool,
@@ -960,12 +967,7 @@ mod custom_channel {
         /// Fills the rest of the current queue with no-op tasks so a partially
         /// filled buffer reaches [`CHANNEL_MAX_TASK`] and the server swaps it in.
         ///
-        /// Both sides of the protocol go through here, [`DeviceClient::flush`] and
-        /// [`Server::try_shutdown`], so the two copies cannot drift apart.
-        ///
-        /// `inline` keeps the client side, which is on the submit path, exactly as it was
-        /// when the body was spelled out in [`DeviceClient::flush`].
-        #[inline]
+        /// Only the server does it, for a flush and in [`Server::try_shutdown`].
         fn pad_with_noops(&self) {
             let index_start =
                 self.available_index
@@ -995,8 +997,14 @@ mod custom_channel {
         /// they fill the buffer: the one moment it has work to run.
         fn enqueued(&self, tasks: u32) {
             let count = self.enqueued_count.fetch_add(tasks, Ordering::SeqCst) + tasks;
-            if count as usize >= CHANNEL_MAX_TASK
-                && self.parked.load(Ordering::SeqCst)
+            if count as usize >= CHANNEL_MAX_TASK {
+                self.wake();
+            }
+        }
+
+        /// Wakes the server if it is parked.
+        fn wake(&self) {
+            if self.parked.load(Ordering::SeqCst)
                 && let Some(server) = self.server.get()
             {
                 server.unpark();
@@ -1055,6 +1063,7 @@ mod custom_channel {
                 queue_ptr: AtomicPtr::new(buffers[0].tasks.as_mut_ptr()),
                 available_index: AtomicU32::new(0),
                 enqueued_count: AtomicU32::new(0),
+                flush: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
                 server: OnceLock::new(),
                 parked: AtomicBool::new(false),
@@ -1078,6 +1087,15 @@ mod custom_channel {
                 if self.ready_to_execute {
                     self.execute_tasks();
                     idle_count = 0;
+                }
+
+                // The load alone keeps the spinning free of writes. The client counts its tasks
+                // before it asks, so they are seen here.
+                if self.state.flush.load(Ordering::SeqCst)
+                    && self.state.flush.swap(false, Ordering::SeqCst)
+                    && self.state.enqueued_count.load(Ordering::SeqCst) > 0
+                {
+                    self.state.pad_with_noops();
                 }
 
                 let queue_size = self.state.enqueued_count.load(Ordering::Acquire) as usize;
@@ -1111,25 +1129,27 @@ mod custom_channel {
             }
         }
 
-        /// Parks the server thread until a client fills a buffer, or for
+        /// Parks the server thread until a client fills a buffer or flushes it, or for
         /// [`PARK_STEP_SERVER`] at most.
         ///
         /// A sleep of fixed length here put the server to sleep through a burst
         /// of work: a host that submits a few kernels, waits on them, then submits
         /// again finds the server asleep each time, and each buffer it fills waits
         /// out the rest of the sleep. Parked, the server runs it as soon as the
-        /// client that filled it says so ([`State::enqueued`]).
+        /// client that filled it says so ([`State::wake`]).
         ///
         /// # Notes
         ///
         /// The flag is raised before the queue is read, and the client reads the
-        /// flag after it counts its task, both sequentially consistent: either
-        /// the server sees the full queue and does not park, or the client sees
-        /// the flag and unparks it. An unpark that lands before the park is kept
+        /// flag after it counts its task or asks for a flush, all sequentially
+        /// consistent: either the server sees that and does not park, or the
+        /// client sees the flag and unparks it. An unpark that lands before the park is kept
         /// by the thread and ends the park at once.
         fn park(&self) {
             self.state.parked.store(true, Ordering::SeqCst);
-            if (self.state.enqueued_count.load(Ordering::SeqCst) as usize) < CHANNEL_MAX_TASK {
+            if (self.state.enqueued_count.load(Ordering::SeqCst) as usize) < CHANNEL_MAX_TASK
+                && !self.state.flush.load(Ordering::SeqCst)
+            {
                 std::thread::park_timeout(PARK_STEP_SERVER);
             }
             self.state.parked.store(false, Ordering::SeqCst);
@@ -1323,6 +1343,24 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("Task was not flushed and processed in time");
         assert!(received);
+    }
+
+    /// A flush must not close the queue for the tasks after it while the server is busy. The
+    /// caller would not get to the release here.
+    #[test]
+    fn test_flushes_leave_the_queue_open_while_the_server_is_busy() {
+        let handle = mock_fixture();
+        let (release, held) = std::sync::mpsc::channel();
+        handle.submit(move |_state| held.recv_timeout(Duration::from_secs(20)).unwrap());
+        handle.flush_queue();
+
+        for _ in 0..8 {
+            handle.submit(|state| state.counter += 1);
+            handle.flush_queue();
+        }
+        release.send(()).unwrap();
+
+        assert_eq!(handle.submit_blocking(|state| state.counter).unwrap(), 8);
     }
 
     /// A task the last client enqueued without flushing still runs before the runner
