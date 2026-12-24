@@ -4,6 +4,9 @@ pub use base::*;
 
 use crate::device::{DeviceId, DeviceService, ServerUtilitiesHandle, ServiceId};
 use core::any::Any;
+use cubecl_environment::future::channel::bounded;
+#[cfg(feature = "std")]
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[cfg(feature = "std")]
 #[allow(dead_code)]
@@ -113,6 +116,31 @@ impl<S: ?Sized + 'static, I: DeviceHandleSpec> DeviceHandle<S, I> {
     pub fn submit<T: FnOnce(&mut S) + Send + 'static>(&self, task: T) {
         let cast = self.cast;
         self.handle.submit(move |state| task(cast(state)))
+    }
+
+    /// Runs `task` on the device thread like [`submit_blocking`](Self::submit_blocking), but only
+    /// the future waits for it, and for everything that was submitted before.
+    ///
+    /// The task runs also if the future is dropped. Its panic is for whoever awaits the future.
+    pub fn submit_async<R: Send + 'static, T: FnOnce(&mut S) -> R + Send + 'static>(
+        &self,
+        task: T,
+    ) -> impl Future<Output = Result<R, CallError>> + Send + 'static {
+        let (sender, receiver) = bounded(1);
+        self.submit(move |state| {
+            #[cfg(feature = "std")]
+            let outcome =
+                catch_unwind(AssertUnwindSafe(|| task(state))).map_err(CallError::from_panic);
+            #[cfg(not(feature = "std"))]
+            let outcome = Ok(task(state));
+            // Nobody listens if the future is gone.
+            let _ = sender.try_send(outcome);
+        });
+        self.flush_queue();
+        async move {
+            let outcome = receiver.recv().await;
+            outcome.unwrap_or_else(|_| Err(CallError::disconnected()))
+        }
     }
 
     pub fn flush_queue(&self) {

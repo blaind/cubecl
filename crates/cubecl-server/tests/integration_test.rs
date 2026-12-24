@@ -5,19 +5,29 @@ use cubecl_server::memory_management::MemoryScope;
 
 use cubecl_common::bytes::Bytes;
 use cubecl_common::device::{DeviceId, ServiceId};
-use cubecl_environment::stream::StreamId;
+use cubecl_environment::{future::block_on, stream::StreamId};
 use cubecl_ir::{ElemType, UIntKind};
 use cubecl_server::client::Client;
+use cubecl_server::id::KernelId;
 use cubecl_server::server::{
     CubeCount, Handle, IoError, KernelArguments, ReduceOperation, ServerError,
 };
+use cubecl_server::storage::BytesResource;
 use cubecl_server::{
     local_tuner,
     tune::{LocalTuner, TunableSet},
 };
 use dummy::*;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    pin::pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{Receiver, channel},
+    },
+    task::{Context, Waker},
+    time::Duration,
+};
 
 #[test_log::test]
 fn created_resource_is_the_same_when_read() {
@@ -28,6 +38,41 @@ fn created_resource_is_the_same_when_read() {
     let obtained_resource = client.read_one(resource_description).unwrap().to_vec();
 
     assert_eq!(resource, obtained_resource)
+}
+
+/// A kernel that is not done before the test says so, like one that has to be compiled first.
+#[derive(Debug)]
+struct Held(Arc<Mutex<Receiver<()>>>);
+
+impl DummyKernel for Held {
+    fn compute(&self, resources: &mut [&mut BytesResource]) {
+        let held = self.0.lock().unwrap().recv_timeout(Duration::from_secs(20));
+        resources[0].write()[0] = held.is_ok() as u8;
+    }
+
+    fn id(&self) -> KernelId {
+        KernelId::new::<Self>()
+    }
+}
+
+/// Whoever polls the read goes on in the meantime. It would not get to the release here if the
+/// calling thread waited for the kernel.
+#[test_log::test]
+fn a_read_waits_for_the_kernels_only_in_its_future() {
+    let client = test_client(&DummyDevice);
+    let (release, held) = channel();
+    let output = client.empty(1);
+    client.launch(
+        Box::new(KernelTask::new(Held(Arc::new(Mutex::new(held))))),
+        CubeCount::Static(1, 1, 1),
+        KernelArguments::new().with_buffers(vec![output.clone().binding()]),
+    );
+
+    let mut read = pin!(client.read_async(vec![output]));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut context).is_pending());
+    release.send(()).unwrap();
+    assert_eq!(block_on(read).unwrap()[0].to_vec(), [1]);
 }
 
 #[test_log::test]

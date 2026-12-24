@@ -301,9 +301,11 @@ impl Client {
             return Box::pin(core::future::ready(Err(err)));
         }
         let stream_id = self.stream_id();
-        self.device
-            .submit_blocking(move |server| server.read(descriptors, stream_id))
-            .unwrap_or_resume()
+        // Only the future waits for the work before the read, which may have to compile kernels.
+        let read = self
+            .device
+            .submit_async(move |server| server.read(descriptors, stream_id));
+        Box::pin(async move { read.await.unwrap_or_resume().await })
     }
 
     /// Given bindings, returns owned resources as bytes.

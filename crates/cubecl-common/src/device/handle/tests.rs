@@ -45,6 +45,26 @@ fn test_recursive_execution_different_state() {
     });
 }
 
+/// A panic of the task is for whoever awaits it, and the device goes on.
+#[test]
+fn test_submit_async_returns_the_result_or_the_panic() {
+    use cubecl_environment::future::block_on;
+
+    let context = DeviceFixture::new(
+        DeviceHandle::<TestDeviceState<1>>::new,
+        DeviceHandle::<TestDeviceState<1>>::shutdown,
+    );
+
+    let failed = context.submit_async(|_state| -> usize { panic!("boom") });
+    let count = context.submit_async(|state| {
+        state.counter += 1;
+        state.counter
+    });
+
+    assert_eq!(block_on(count).unwrap(), 1);
+    assert_eq!(block_on(failed).unwrap_err().message(), Some("boom"));
+}
+
 #[derive(Debug, Clone, Default, new)]
 /// Type is only to create different type ids. Device ids come from the test fixture,
 /// so this only exists to keep the [`Device`] implementation below compiling.
