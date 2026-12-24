@@ -209,7 +209,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         stream_id: StreamId,
         bindings: KernelArguments,
         compiler_info: CompilerInfo,
-    ) -> Result<BindingsResource, IoError> {
+    ) -> Result<BindingsResource, ServerError> {
         // Store all the resources we'll be using. This could be eliminated if
         // there was a way to tie the lifetime of the resource to the memory handle.
         let mut resources = Vec::with_capacity(bindings.resources.len());
@@ -222,8 +222,17 @@ impl<C: WgpuCompiler> WgpuServer<C> {
                         .stream(&stream_id)
                         .capturing
                         .touch(b.stream, b.memory.descriptor().location());
-                    let stream = self.scheduler.stream(&b.stream);
-                    let resource = stream.resource(b)?;
+                    let memory = b.memory.id();
+                    let (stream, failures) = self.scheduler.stream_and_failures(&b.stream);
+                    let resource = stream.resource(b).map_err(|err| {
+                        // Why an output has no memory says more than that it has none, and the
+                        // other outputs of the launch carry this error as well.
+                        failures
+                            .unallocated_failure(memory)
+                            .and_then(|failure| failures.error(failure))
+                            .cloned()
+                            .unwrap_or(ServerError::Io(err))
+                    })?;
                     resources.push(resource);
                 }
                 KernelResource::TensorMap(_) => panic!("Tensor map not supported in wgpu"),
@@ -656,9 +665,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                 }
             });
 
-            let resources = server
-                .prepare_bindings(stream_id, args, compiler_info)
-                .map_err(ServerError::Io)?;
+            let resources = server.prepare_bindings(stream_id, args, compiler_info)?;
 
             let task = ScheduleTask::Execute {
                 pipeline,

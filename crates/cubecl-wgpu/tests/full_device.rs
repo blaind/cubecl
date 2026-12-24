@@ -48,6 +48,14 @@ fn add(input: &[u32], out: &mut [u32], amount: u32) {
     }
 }
 
+#[cube(launch)]
+fn add_twice(input: &[u32], first: &mut [u32], second: &mut [u32], amount: u32) {
+    if ABSOLUTE_POS < first.len() {
+        first[ABSOLUTE_POS] = input[ABSOLUTE_POS] + amount;
+        second[ABSOLUTE_POS] = input[ABSOLUTE_POS] + amount;
+    }
+}
+
 /// The tests are one process to the driver, so only one of them uses the memory at a time.
 static MEMORY: Mutex<()> = Mutex::new(());
 
@@ -272,6 +280,31 @@ fn only_what_depends_on_a_failed_allocation_fails() {
     let [again, ..] = small.take(&small.plus_one(&kept[0]));
     assert_eq!(again.unwrap(), vec![1; WORDS]);
     assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
+}
+
+/// A fused kernel has many outputs, and one without memory fails them all.
+#[test]
+fn every_output_of_a_failed_launch_says_why() {
+    let small = small_device!(with_limit);
+    let input = small.filled(1024, 1);
+    let first = small.client.empty(1024 * size_of::<u32>());
+    let second = small.client.empty(2 * LIMIT as usize);
+    add_twice::launch(
+        &small.client,
+        CubeCount::Static(4, 1, 1),
+        CubeDim::new_1d(256),
+        unsafe { BufferArg::from_raw_parts(input, 1024) },
+        unsafe { BufferArg::from_raw_parts(first.clone(), 1024) },
+        unsafe { BufferArg::from_raw_parts(second.clone(), 1024) },
+        1,
+    );
+
+    for output in [first, second] {
+        for way_out in small.take(&output) {
+            let err = way_out.expect_err("this was never computed").to_string();
+            assert!(err.contains("out of device memory"), "{err}");
+        }
+    }
 }
 
 /// The limit is one for all streams, and dropped buffers count no more.
