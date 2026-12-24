@@ -16,7 +16,10 @@ use crate::{
     },
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
-use core::any::{Any, TypeId};
+use core::{
+    any::{Any, TypeId},
+    sync::atomic::Ordering,
+};
 
 #[cfg(not(target_family = "wasm"))]
 mod lazy;
@@ -1505,6 +1508,23 @@ impl Client {
     /// Get the features supported by the compute server.
     pub fn features(&self) -> &Features {
         &self.utilities.properties.features
+    }
+
+    /// How many launches were refused because their kernel did not compile. It waits until the
+    /// device's thread has seen everything that was launched before.
+    pub(crate) fn refused_kernels(&self) -> usize {
+        self.device.submit_blocking(|_| ()).unwrap_or_resume();
+        self.utilities.refused_kernels.load(Ordering::Relaxed)
+    }
+
+    /// Whether launches were refused since `before`. The caller runs another kernel instead, so
+    /// they do not count for whoever called it.
+    pub(crate) fn forgive_refused_kernels(&self, before: usize) -> bool {
+        let refused = self.refused_kernels().saturating_sub(before);
+        self.utilities
+            .refused_kernels
+            .fetch_sub(refused, Ordering::Relaxed);
+        refused > 0
     }
 
     /// The device properties, shared: what a kernel keeps to expand itself

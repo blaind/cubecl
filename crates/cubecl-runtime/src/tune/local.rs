@@ -210,7 +210,7 @@ where
 
         // The fast path missed, so this would tune.
         if StreamId::current().is_untuned() {
-            return operations.best_guess(&key, inputs);
+            return operations.best_guess(client, &key, inputs);
         }
 
         let fastest = tuner.check_tune::<I, Out, Id>(

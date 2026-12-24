@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use core::{
     fmt::{Debug, Display},
     hash::{BuildHasher, Hash},
+    sync::atomic::AtomicUsize,
 };
 use cubecl_common::{
     bytes::Bytes,
@@ -134,6 +135,9 @@ pub struct ServerUtilities {
     pub target_properties: Arc<TargetProperties>,
     /// The logger based on global cubecl configs.
     pub logger: Arc<ServerLogger>,
+    /// How many launches the server refused because their kernel did not compile. A tuner that ran
+    /// another kernel instead takes them off again.
+    pub refused_kernels: AtomicUsize,
     /// How to create the allocation.
     pub layout_policy: Box<dyn MemoryLayoutPolicy>,
     /// Whether the server can move data to a peer server of the same runtime
@@ -200,6 +204,7 @@ impl ServerUtilities {
             properties: Arc::new(properties),
             target_properties: Arc::new(target_properties),
             logger,
+            refused_kernels: AtomicUsize::new(0),
             // Create the GPU client if needed.
             #[cfg(feature = "profile-tracy")]
             gpu_client: client

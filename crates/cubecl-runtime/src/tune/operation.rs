@@ -5,10 +5,14 @@ use alloc::vec::Vec;
 use core::fmt::{Debug, Display};
 use core::hash::Hash;
 use cubecl_common::hash::StableHasher;
+use cubecl_ir::features::Plane;
 
 use alloc::format;
 
-use crate::tune::{Bounds, BoundsGenerator, Eviction, Evictor};
+use crate::{
+    client::Client,
+    tune::{Bounds, BoundsGenerator, Eviction, Evictor},
+};
 
 use super::{
     AutotuneError, input_generator::InputGenerator, key_generator::KeyGenerator,
@@ -131,7 +135,7 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
     ///
     /// The groups state for each key which tunables are worth a try, so their plan is the best
     /// guess there is. The others follow in order, because the first one always works.
-    pub(crate) fn best_guess<'a>(&self, key: &K, inputs: F::At<'a>) -> Output
+    pub(crate) fn best_guess<'a>(&self, client: &Client, key: &K, inputs: F::At<'a>) -> Output
     where
         F::At<'a>: Clone,
     {
@@ -140,11 +144,22 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
             let batch = plan.next();
             (!batch.is_empty()).then(|| batch.indices())
         });
-        planned
-            .flatten()
-            .chain(0..self.len())
-            .find_map(|index| self.fastest(index).execute(inputs.clone()).ok())
-            .expect("All autotune operations failed, no viable operation found.")
+        // Without planes some tunables accept inputs for a kernel that does not compile. Only
+        // then this looks for them, because it waits for the compiler.
+        let has_planes = client.features().plane.contains(Plane::Ops);
+        for index in planned.flatten().chain(0..self.len()) {
+            let refused = (!has_planes).then(|| client.refused_kernels());
+            let Ok(output) = self.fastest(index).execute(inputs.clone()) else {
+                continue;
+            };
+            if let Some(before) = refused
+                && client.forgive_refused_kernels(before)
+            {
+                continue;
+            }
+            return output;
+        }
+        panic!("All autotune operations failed, no viable operation found.")
     }
 
     /// What the tunable at `index` is [identified](Tunable::identified) by. The index is one

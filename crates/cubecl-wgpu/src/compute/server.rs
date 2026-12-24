@@ -3,6 +3,7 @@ use cubecl_server::kernel::BufferIOAttr;
 use cubecl_server::kernel::DebugInformation;
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::sync::atomic::Ordering;
 
 use super::device_poison::PoisonWatch;
 use super::graph::WgpuGraph;
@@ -32,8 +33,8 @@ use cubecl_environment::future::DynFut;
 #[cfg(feature = "spirv")]
 use cubecl_environment::persistence::Store;
 use cubecl_environment::stream::StreamId;
-use cubecl_ir::MemoryDeviceProperties;
-use cubecl_server::compiler::CompilationRecording;
+use cubecl_ir::{MemoryDeviceProperties, features::Plane};
+use cubecl_server::compiler::{CompilationError, CompilationRecording};
 #[cfg(feature = "spirv")]
 use cubecl_server::compiler::{KernelCacheKey, compilation_store, store_compiled};
 use cubecl_server::memory_management::{
@@ -285,6 +286,24 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         self.scheduler.logger.log_compilation(&compiled);
 
         compiler.validate_ir(&compiled.repr, &self.utilities.properties)?;
+        // The driver would refuse it as well, but only later, and then nobody can take another
+        // kernel. Both the operations and the builtins of WGSL have this word in their names.
+        let has_planes = self
+            .utilities
+            .properties
+            .features
+            .plane
+            .contains(Plane::Ops);
+        if !has_planes && compiler.lang_tag() == "wgsl" && compiled.source.contains("subgroup") {
+            return Err(CompilationError::UnsupportedInstruction {
+                reason: format!(
+                    "{} needs subgroups, which the device lacks",
+                    kernel_id.type_name()
+                ),
+                backtrace: BackTrace::capture(),
+            }
+            .into());
+        }
         // The compiled kernel's per-buffer answer, before the repr is
         // consumed: what the write scope stages from.
         let io = compiled.io.take().map(Arc::from);
@@ -599,6 +618,9 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         let (pipeline, compiler_info, io) = match self.pipeline(kernel, &args) {
             Ok(val) => val,
             Err(err) => {
+                self.utilities
+                    .refused_kernels
+                    .fetch_add(1, Ordering::Relaxed);
                 let error = ServerError::Launch(err);
                 self.scheduler.stream(&stream_id).profile_failure(&error);
                 if !launch_mode.is_skipped() {
